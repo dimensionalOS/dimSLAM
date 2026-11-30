@@ -48,6 +48,8 @@ pub struct DimSlamCoreConfig {
     pub speed_gate_max_angular: f64,
     /// Stamp spread one frame set may span, milliseconds; the default is cuVSLAM's 1 ms contract.
     pub max_skew_ms: f64,
+    /// Seconds; images this far behind the newest stop waiting for partners. The default is cuVSLAM's own max_frame_delta_s.
+    pub max_frame_delta_s: f64,
     /// Noise of the tracker's frame-to-frame motion, [x y z roll pitch yaw], fused as a
     /// `pose_delta` source: <0 the tracker's own covariance (the default: a lost or
     /// uninitialized tracker reports it enormous), >0 fixed, 0 drops a translation axis and
@@ -106,6 +108,7 @@ impl Default for DimSlamCoreConfig {
             speed_gate_max_linear: cuvslam.speed_gate_max_linear,
             speed_gate_max_angular: cuvslam.speed_gate_max_angular,
             max_skew_ms: cuvslam.max_skew_ms,
+            max_frame_delta_s: cuvslam.max_frame_delta_s,
             visual_odom_pose_variances: [-1.0; 6],
             odom_frame_id: "odom".to_string(),
             output_frame_id: "base_link".to_string(),
@@ -193,6 +196,7 @@ impl DimSlamCore {
             // The filter owns the IMUs; cuVSLAM's own inertial mode would double-count them.
             enable_imu: false,
             max_skew_ms: config.max_skew_ms,
+            max_frame_delta_s: config.max_frame_delta_s,
         })?;
         crate::log::set_throttle_interval(config.warn_throttle_s);
         let mut lio = LioConfig::default();

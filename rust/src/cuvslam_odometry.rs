@@ -215,6 +215,9 @@ pub struct CuvslamOdometryConfig {
     /// A software-triggered rig needs this widened: Spot's images land within ~15 ms of each
     /// other and its depth trails its camera by up to ~90 ms, so every set is dropped at 1 ms.
     pub max_skew_ms: f64,
+    /// Seconds; images and IMU samples this far behind the newest stop waiting to be tracked, so a
+    /// dead camera cannot grow the queues. The default is cuVSLAM's own max_frame_delta_s.
+    pub max_frame_delta_s: f64,
 }
 
 /// A zeroed default would silently pick mono.
@@ -233,6 +236,7 @@ impl Default for CuvslamOdometryConfig {
             speed_gate_max_angular: 0.0,
             enable_imu: false,
             max_skew_ms: 1.0,
+            max_frame_delta_s: 1.0,
         }
     }
 }
@@ -240,7 +244,11 @@ impl Default for CuvslamOdometryConfig {
 /// The newest set of queued images, one per camera, whose stamps agree within `limit` ns,
 /// taken out with everything older; images that can no longer find partners are dropped.
 /// Each queue is one camera's stream, oldest first, and each stream arrives in order.
-fn take_frame_set(queues: &mut [VecDeque<ImageFrame>], limit: i64) -> Option<Vec<ImageFrame>> {
+fn take_frame_set(
+    queues: &mut [VecDeque<ImageFrame>],
+    limit: i64,
+    max_frame_delta: i64,
+) -> Option<Vec<ImageFrame>> {
     // A partner is either still queued or yet to come, so an image older than another
     // camera's oldest queued one (by more than the limit) has missed its partner for good.
     let oldest: Vec<Option<i64>> = queues
@@ -256,6 +264,18 @@ fn take_frame_set(queues: &mut [VecDeque<ImageFrame>], limit: i64) -> Option<Vec
             while queue
                 .front()
                 .is_some_and(|image| image.timestamp_ns < horizon - limit)
+            {
+                queue.pop_front();
+            }
+        }
+    }
+    // A dead camera looks like a lagging one, so nothing waits for a partner past the frame gap.
+    let newest = queues.iter().filter_map(|queue| queue.back()).map(|image| image.timestamp_ns).max();
+    if let Some(newest) = newest {
+        for queue in queues.iter_mut() {
+            while queue
+                .front()
+                .is_some_and(|image| image.timestamp_ns < newest.saturating_sub(max_frame_delta))
             {
                 queue.pop_front();
             }
@@ -562,7 +582,7 @@ impl CuvslamCore {
             return;
         }
         // Kept until the next tracked frame drains it: every sample since the last frame is
-        // the motion cuVSLAM integrates to it. Grows only while the cameras are silent.
+        // the motion cuVSLAM integrates to it, back no further than max_frame_delta_s.
         self.pending_imu.push_back(ffi::CuvImuMeasurement {
             timestamp_ns: msg.timestamp_ns,
             linear_accelerations: [
@@ -577,6 +597,13 @@ impl CuvslamCore {
             ],
         });
         self.imu_samples += 1;
+        while self
+            .pending_imu
+            .front()
+            .is_some_and(|m| m.timestamp_ns < msg.timestamp_ns.saturating_sub(self.max_frame_delta_ns()))
+        {
+            self.pending_imu.pop_front();
+        }
     }
 
     pub fn handle_image(&mut self, img: ImageFrame, tf: &dyn TfLookup) -> Option<OdometryEstimate> {
@@ -608,16 +635,20 @@ impl CuvslamCore {
         (self.config.max_skew_ms.max(0.0) * 1.0e6).round() as i64
     }
 
+    fn max_frame_delta_ns(&self) -> i64 {
+        (self.config.max_frame_delta_s.max(0.0) * 1.0e9).round() as i64
+    }
+
     /// Fills each camera's `image` with the newest set of queued images whose stamps agree.
     /// False when no camera has a partner yet.
     fn match_frame_set(&mut self) -> bool {
-        let limit = self.skew_limit_ns();
+        let (limit, max_frame_delta) = (self.skew_limit_ns(), self.max_frame_delta_ns());
         let mut queues: Vec<VecDeque<ImageFrame>> = self
             .cameras
             .iter_mut()
             .map(|camera| std::mem::take(&mut camera.queued))
             .collect();
-        let matched = take_frame_set(&mut queues, limit);
+        let matched = take_frame_set(&mut queues, limit, max_frame_delta);
         for (camera, queue) in self.cameras.iter_mut().zip(queues) {
             camera.queued = queue;
         }
@@ -1269,14 +1300,14 @@ mod tests {
             [0, 100, 200, 300].map(stamped).into_iter().collect::<VecDeque<_>>(),
             VecDeque::new(),
         ];
-        assert!(take_frame_set(&mut queues, 1).is_none());
+        assert!(take_frame_set(&mut queues, 1, i64::MAX).is_none());
         queues[1].push_back(stamped(0));
-        let set = take_frame_set(&mut queues, 1).expect("both have frame 0");
+        let set = take_frame_set(&mut queues, 1, i64::MAX).expect("both have frame 0");
         assert_eq!(set.iter().map(|image| image.timestamp_ns).collect::<Vec<_>>(), [0, 0]);
         assert_eq!(stamps(&queues[0]), [100, 200, 300]);
         queues[1].push_back(stamped(100));
         queues[1].push_back(stamped(200));
-        let set = take_frame_set(&mut queues, 1).expect("frame 200 is the newest common");
+        let set = take_frame_set(&mut queues, 1, i64::MAX).expect("frame 200 is the newest common");
         assert_eq!(set.iter().map(|image| image.timestamp_ns).collect::<Vec<_>>(), [200, 200]);
         assert_eq!(stamps(&queues[0]), [300]);
         assert!(queues[1].is_empty());
@@ -1289,9 +1320,21 @@ mod tests {
             [100, 200].map(stamped).into_iter().collect::<VecDeque<_>>(),
             [200].map(stamped).into_iter().collect::<VecDeque<_>>(),
         ];
-        let set = take_frame_set(&mut queues, 1).expect("frame 200 pairs");
+        let set = take_frame_set(&mut queues, 1, i64::MAX).expect("frame 200 pairs");
         assert_eq!(set[0].timestamp_ns, 200);
         assert!(queues.iter().all(VecDeque::is_empty));
+    }
+
+    #[test]
+    fn a_dead_cameras_partner_keeps_only_the_frame_gap() {
+        // The right camera stopped at frame 0; the left kept going for 3 s.
+        let second = 1_000_000_000;
+        let mut queues = vec![
+            (1..=30).map(|i| stamped(i * second / 10)).collect::<VecDeque<_>>(),
+            VecDeque::new(),
+        ];
+        assert!(take_frame_set(&mut queues, 1, second).is_none());
+        assert_eq!(stamps(&queues[0]), (20..=30).map(|i| i * second / 10).collect::<Vec<_>>());
     }
 
     #[test]
