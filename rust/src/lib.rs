@@ -54,6 +54,7 @@ pub mod odometry_fusion;
 pub mod types;
 
 pub use cuvslam_odometry::{CameraConfig, CuvslamCore, CuvslamOdometryConfig};
+pub use urdf_body_filter;
 pub use dim_slam_core::{DeskewedCloud, DimSlamCore, DimSlamCoreConfig};
 pub use odometry_fusion::{
     DeskewConfig, DeskewFrame, ImuConfig, InitialStds, LidarConfig, MapConfig, ProcessNoise,

@@ -169,7 +169,8 @@ pub struct DimSlamCore {
     publish_every: u32,
     /// Poses the filter has produced, for `publish_every`.
     produced: u64,
-    deskew_frame_id: String,
+    /// None: each scan's own lidar frame.
+    deskew_frame_id: Option<String>,
     /// The configured sources, then the tracker.
     sources: Vec<SourceState>,
     /// rad^2: one frame's rotation variance from the camera's focal length, once known.
@@ -275,8 +276,9 @@ impl DimSlamCore {
             publish_every: config.publish_every.max(1),
             produced: 0,
             deskew_frame_id: match config.deskew.frame {
-                DeskewFrame::Output => config.output_frame_id.clone(),
-                DeskewFrame::Odom => config.odom_frame_id.clone(),
+                DeskewFrame::Output => Some(config.output_frame_id.clone()),
+                DeskewFrame::Odom => Some(config.odom_frame_id.clone()),
+                DeskewFrame::Lidar => None,
             },
             output_frame_id: config.output_frame_id,
             odom_frame_id: config.odom_frame_id,
@@ -659,17 +661,34 @@ impl DimSlamCore {
         let scans: Vec<DeskewedScan> = self.odometry.take_deskewed().collect();
         scans
             .into_iter()
-            .map(|scan| DeskewedCloud {
-                cloud: PointCloud {
-                    timestamp_ns: (scan.stamp * 1e9).round() as i64,
-                    frame_id: self.deskew_frame_id.clone(),
-                    points: scan.points.iter().map(|p| p.position).collect(),
-                },
-                intensities: scan.points.iter().map(|p| p.reflectivity).collect(),
-                lidar: scan.lidar,
-                lidar_frame_id: self.lidars.get(scan.lidar).cloned().unwrap_or_default(),
+            .map(|scan| {
+                let lidar_frame_id = self.lidars.get(scan.lidar).cloned().unwrap_or_default();
+                DeskewedCloud {
+                    cloud: PointCloud {
+                        timestamp_ns: (scan.stamp * 1e9).round() as i64,
+                        frame_id: self.deskew_frame_id.clone().unwrap_or_else(|| lidar_frame_id.clone()),
+                        points: scan.points.iter().map(|p| p.position).collect(),
+                    },
+                    intensities: scan.points.iter().map(|p| p.reflectivity).collect(),
+                    lidar: scan.lidar,
+                    lidar_frame_id,
+                }
             })
             .collect()
+    }
+
+    /// Cuts the robot's body from every deskewed scan, posed at the scan's end by the joint states.
+    pub fn set_body_mask(&mut self, mask: urdf_body_filter::BodyMask) {
+        self.odometry.set_body_mask(mask);
+    }
+
+    /// One joint state (stamp in ns) for the body mask; false when it holds nothing usable.
+    pub fn push_joint_state(&mut self, timestamp_ns: i64, positions: Vec<(String, f64)>) -> bool {
+        self.odometry.push_joint_state(timestamp_ns as f64 * 1e-9, positions)
+    }
+
+    pub fn body_mask_stats(&self) -> crate::odometry_fusion::lio_odometry::BodyMaskStats {
+        self.odometry.body_mask_stats
     }
 }
 

@@ -252,7 +252,7 @@ impl Default for MapConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct DeskewConfig {
     pub enabled: bool,
-    /// "output": the body at the scan's end; "odom": the filter's world.
+    /// "output": the body at the scan's end; "odom": the filter's world; "lidar": the scan's own lidar at its end.
     pub frame: DeskewFrame,
     /// m: one point per cube of this side; 0 keeps every point.
     pub voxel: f32,
@@ -274,6 +274,7 @@ pub enum DeskewFrame {
     #[default]
     Output,
     Odom,
+    Lidar,
 }
 
 /// How fast the body's motion can change unannounced: random-walk variances, per s^2, of the

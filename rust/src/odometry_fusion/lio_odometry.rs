@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 
 use nalgebra::{Matrix3, UnitQuaternion, Vector3};
+use urdf_body_filter::BodyMask;
 
 use super::lio_filter::{
     initial_covariance, process_noise, BiasAt, ImuMeasurement, ImuMount, Innovation,
@@ -193,6 +194,19 @@ pub struct LioOdometry {
     deskewed: VecDeque<DeskewedScan>,
     /// s: the longest span of a scan queued for deskewing.
     longest_scan: f64,
+    /// With one set: each deskewed scan loses the robot's body, posed at the scan's end in the body frame.
+    body_mask: Option<BodyMask>,
+    pub body_mask_stats: BodyMaskStats,
+}
+
+/// What the body mask did to deskewed scans so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BodyMaskStats {
+    pub scans: u64,
+    /// Scans dropped because the body could not be posed (no joint state yet).
+    pub unposed: u64,
+    pub points_in: u64,
+    pub points_removed: u64,
 }
 
 /// What a sensor other than the first IMU measured.
@@ -289,6 +303,8 @@ impl LioOdometry {
             deskew_pending: VecDeque::new(),
             deskewed: VecDeque::new(),
             longest_scan: 0.0,
+            body_mask: None,
+            body_mask_stats: BodyMaskStats::default(),
         }
         .with_lidar_waits()
     }
@@ -981,19 +997,33 @@ impl LioOdometry {
             if scan.end < first {
                 continue;
             }
-            if let Some(deskewed) = self.deskew(scan) {
-                self.deskewed.push_back(deskewed);
+            let masking = self.body_mask.is_some();
+            match self.deskew(scan) {
+                Some((deskewed, removed)) => {
+                    if masking {
+                        self.body_mask_stats.scans += 1;
+                        self.body_mask_stats.points_in += (deskewed.points.len() + removed) as u64;
+                        self.body_mask_stats.points_removed += removed as u64;
+                    }
+                    self.deskewed.push_back(deskewed);
+                }
+                None if masking => self.body_mask_stats.unposed += 1,
+                None => {}
             }
         }
         self.deskew_pending = waiting;
     }
 
-    fn deskew(&self, scan: PendingDeskew) -> Option<DeskewedScan> {
+    /// The scan moved to its end and, with a body mask, without the body; None when it can't be (no pose, or a
+    /// mask that can't be posed yet). Also how many body points it lost.
+    fn deskew(&self, scan: PendingDeskew) -> Option<(DeskewedScan, usize)> {
         let (mount_rotation, mount_translation) = (*self.lidars.get(scan.lidar)?)?;
         let (end_rotation, end_position) = self.pose_at(scan.end)?;
         let to_end = end_rotation.inverse();
         let frame = self.config.deskew.frame;
-        let mut points = Vec::with_capacity(scan.points.len());
+        let mut kept = Vec::with_capacity(scan.points.len());
+        // each point in the body frame at the scan's end, and in the world
+        let mut body = Vec::with_capacity(scan.points.len());
         for p in &scan.points {
             let Some((rotation, position)) = self.pose_at(scan.begin + p.time_ms as f64 / 1000.0)
             else {
@@ -1005,24 +1035,54 @@ impl LioOdometry {
                 p.position[2] as f64,
             );
             let world = rotation * (mount_rotation * lidar + mount_translation) + position;
+            let at_end = to_end * (world - end_position);
+            body.push([at_end.x, at_end.y, at_end.z]);
+            kept.push((*p, world, at_end));
+        }
+        // the body is cut after deskewing, posed at the scan's end
+        let on_body = match &self.body_mask {
+            Some(mask) => mask.on_body(scan.end, &body).ok()?,
+            None => vec![false; kept.len()],
+        };
+        let removed = on_body.iter().filter(|b| **b).count();
+        let to_lidar = mount_rotation.transpose();
+        let mut points = Vec::with_capacity(kept.len() - removed);
+        for ((p, world, at_end), on) in kept.into_iter().zip(on_body) {
+            if on {
+                continue;
+            }
             let out = match frame {
                 DeskewFrame::Odom => world,
-                DeskewFrame::Output => to_end * (world - end_position),
+                DeskewFrame::Output => at_end,
+                DeskewFrame::Lidar => to_lidar * (at_end - mount_translation),
             };
             points.push(SurfacePoint {
                 position: [out.x as f32, out.y as f32, out.z as f32],
-                ..*p
+                ..p
             });
         }
         let voxel = self.config.deskew.voxel;
         if voxel > 0.0 {
             points = voxel_centroids(&points, voxel);
         }
-        Some(DeskewedScan {
-            lidar: scan.lidar,
-            stamp: scan.end,
-            points,
-        })
+        Some((
+            DeskewedScan {
+                lidar: scan.lidar,
+                stamp: scan.end,
+                points,
+            },
+            removed,
+        ))
+    }
+
+    /// Deskewed scans lose the body from here on (clouds in the body frame, which is the URDF root unless the mask says).
+    pub fn set_body_mask(&mut self, mask: BodyMask) {
+        self.body_mask = Some(mask);
+    }
+
+    /// A joint state (s, named positions) for posing the body mask; false when there is no mask or it was refused.
+    pub fn push_joint_state(&mut self, stamp: f64, positions: Vec<(String, f64)>) -> bool {
+        self.body_mask.as_mut().is_some_and(|mask| mask.push_joint_state(stamp, positions))
     }
 
     /// Scans deskewed since the last call, oldest first.
@@ -1230,7 +1290,7 @@ mod tests {
         let lever = Vector3::new(0.3, 0.0, 0.1);
         let yaw = |t: f64| UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.0, w * t));
         let moved = |t: f64| Vector3::new(0.5 * t, 0.0, 0.0);
-        for frame in [DeskewFrame::Output, DeskewFrame::Odom] {
+        for frame in [DeskewFrame::Output, DeskewFrame::Odom, DeskewFrame::Lidar] {
             let mut config = LioConfig::default();
             config.deskew.enabled = true;
             config.deskew.frame = frame;
@@ -1274,11 +1334,124 @@ mod tests {
                 let expected = match frame {
                     DeskewFrame::Odom => *w,
                     DeskewFrame::Output => yaw(end).inverse() * (w - moved(end)),
+                    DeskewFrame::Lidar => yaw(end).inverse() * (w - moved(end)) - lever,
                 };
                 let got = Vector3::new(p.position[0] as f64, p.position[1] as f64, p.position[2] as f64);
                 assert!((got - expected).norm() < 1e-4, "{frame:?}: {got} vs {expected}");
             }
         }
+    }
+
+    /// The body is cut from the deskewed points, posed at the scan's end: a box around where some ring points sit at
+    /// the end takes exactly those, though the raw points (each where the body was at its own instant) fall elsewhere.
+    #[test]
+    fn body_mask_cuts_after_deskewing() {
+        let w = 2.0;
+        let lever = Vector3::new(0.3, 0.0, 0.1);
+        let yaw = |t: f64| UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.0, w * t));
+        let moved = |t: f64| Vector3::new(0.5 * t, 0.0, 0.0);
+        let (begin, end) = (10.0, 10.1);
+        let world: Vec<Vector3<f64>> = (0..100)
+            .map(|i| {
+                let a = i as f64 * 0.0628;
+                Vector3::new(5.0 * a.cos(), 5.0 * a.sin(), 0.5)
+            })
+            .collect();
+        let at_end: Vec<Vector3<f64>> = world.iter().map(|w| yaw(end).inverse() * (w - moved(end))).collect();
+        // a box in the body frame around the end positions of points 0..10
+        let (low, high) = at_end[..10].iter().fold(
+            ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+            |(lo, hi), p| {
+                ([lo[0].min(p.x), lo[1].min(p.y), lo[2].min(p.z)], [hi[0].max(p.x), hi[1].max(p.y), hi[2].max(p.z)])
+            },
+        );
+        let centre: [f64; 3] = std::array::from_fn(|i| (low[i] + high[i]) / 2.0);
+        let size: [f64; 3] = std::array::from_fn(|i| high[i] - low[i] + 0.002);
+        let inside = |p: &Vector3<f64>| (0..3).all(|i| (p[i] - centre[i]).abs() <= size[i] / 2.0);
+        let urdf = format!(
+            r#"<robot name="r"><link name="base"><collision><origin xyz="{} {} {}"/><geometry><box size="{} {} {}"/></geometry></collision></link></robot>"#,
+            centre[0], centre[1], centre[2], size[0], size[1], size[2]
+        );
+        let body = urdf_body_filter::Body::from_urdf(&urdf, &urdf_body_filter::Options { padding_m: 0.0, links: None }).unwrap();
+        let mut config = LioConfig::default();
+        config.deskew.enabled = true;
+        config.deskew.frame = DeskewFrame::Output;
+        let mut lio = LioOdometry::new(config, Vec::new(), vec![LidarConfig::default()]);
+        lio.set_lidar_mount(0, Matrix3::identity(), lever);
+        lio.set_body_mask(BodyMask::new(body, urdf_body_filter::Transform::IDENTITY, 5.0));
+        for i in 0..=20 {
+            let t = begin + 0.005 * i as f64;
+            lio.trajectory.push_back((t, yaw(t), moved(t)));
+        }
+        let raw: Vec<Vector3<f64>> = world
+            .iter()
+            .enumerate()
+            .map(|(i, p)| yaw(begin + 0.001 * i as f64).inverse() * (p - moved(begin + 0.001 * i as f64)) - lever)
+            .collect();
+        let points: Vec<SurfacePoint> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, l)| SurfacePoint {
+                position: [l.x as f32, l.y as f32, l.z as f32],
+                reflectivity: 0.0,
+                time_ms: i as f32,
+            })
+            .collect();
+        let pending = || PendingDeskew { lidar: 0, begin, end, points: points.clone() };
+        let expected_cut = at_end.iter().filter(|p| inside(p)).count();
+        let raw_cut = raw.iter().map(|l| l + lever).filter(|p| inside(p)).count();
+        assert!(expected_cut >= 10);
+        assert_ne!(expected_cut, raw_cut, "the test must tell deskewed from raw positions");
+        // a body that needs no joints is posed at once
+        lio.deskew_pending.push_back(pending());
+        lio.deskew_ready();
+        let scans: Vec<DeskewedScan> = lio.take_deskewed().collect();
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].points.len(), world.len() - expected_cut);
+        for p in &scans[0].points {
+            let got = Vector3::new(p.position[0] as f64, p.position[1] as f64, p.position[2] as f64);
+            assert!(!inside(&got), "{got} is on the body");
+        }
+        assert_eq!(lio.body_mask_stats.points_removed, expected_cut as u64);
+        assert_eq!(lio.body_mask_stats.scans, 1);
+    }
+
+    /// A body whose joints have no state yet can't be posed: the scan is dropped (counted), not published uncut.
+    #[test]
+    fn body_mask_drops_scans_until_a_joint_state() {
+        let urdf = r#"<robot name="r"><link name="base"/>
+          <link name="leg"><collision><geometry><box size="0.2 0.2 1"/></geometry></collision></link>
+          <joint name="hip" type="revolute"><parent link="base"/><child link="leg"/><axis xyz="0 1 0"/>
+            <limit lower="-3" upper="3" effort="1" velocity="1"/></joint></robot>"#;
+        let body = urdf_body_filter::Body::from_urdf(urdf, &urdf_body_filter::Options { padding_m: 0.0, links: None }).unwrap();
+        let mut config = LioConfig::default();
+        config.deskew.enabled = true;
+        let mut lio = LioOdometry::new(config, Vec::new(), vec![LidarConfig::default()]);
+        lio.set_lidar_mount(0, Matrix3::identity(), Vector3::zeros());
+        lio.set_body_mask(BodyMask::new(body, urdf_body_filter::Transform::IDENTITY, 5.0));
+        lio.trajectory.push_back((0.0, UnitQuaternion::identity(), Vector3::zeros()));
+        lio.trajectory.push_back((1.0, UnitQuaternion::identity(), Vector3::zeros()));
+        let scan = |begin: f64| PendingDeskew {
+            lidar: 0,
+            begin,
+            end: begin + 0.1,
+            points: vec![
+                SurfacePoint { position: [0.0, 0.0, 0.0], reflectivity: 0.0, time_ms: 0.0 },
+                SurfacePoint { position: [3.0, 0.0, 0.0], reflectivity: 0.0, time_ms: 0.0 },
+            ],
+        };
+        lio.deskew_pending.push_back(scan(0.2));
+        lio.deskew_ready();
+        assert_eq!(lio.take_deskewed().count(), 0);
+        assert_eq!(lio.body_mask_stats.unposed, 1);
+        // the only state came long before the scan: the newest still poses it
+        assert!(lio.push_joint_state(0.0, vec![("hip".to_string(), 0.0)]));
+        lio.deskew_pending.push_back(scan(0.5));
+        lio.deskew_ready();
+        let scans: Vec<DeskewedScan> = lio.take_deskewed().collect();
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].points.len(), 1);
+        assert_eq!(scans[0].points[0].position, [3.0, 0.0, 0.0]);
     }
 
     /// A body at the origin, still for a second (to level), then spun up over half a second to
