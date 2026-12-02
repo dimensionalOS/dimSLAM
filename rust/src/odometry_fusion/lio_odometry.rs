@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 
 use nalgebra::{Matrix3, UnitQuaternion, Vector3};
-use urdf_body_filter::BodyMask;
+use usd_point_mask::{BodyMask, Mode as BodyMaskMode};
 
 use super::lio_filter::{
     initial_covariance, process_noise, BiasAt, ImuMeasurement, ImuMount, Innovation,
@@ -116,6 +116,8 @@ pub struct DeskewedScan {
     /// s: the scan's end.
     pub stamp: f64,
     pub points: Vec<SurfacePoint>,
+    /// With a labeling body mask: each point's body label (0 = off the body), else empty.
+    pub labels: Vec<u32>,
 }
 
 /// The pose published for one scan.
@@ -196,6 +198,8 @@ pub struct LioOdometry {
     longest_scan: f64,
     /// With one set: each deskewed scan loses the robot's body, posed at the scan's end in the body frame.
     body_mask: Option<BodyMask>,
+    /// Filter drops the body's points from deskewed scans; Label keeps them, labeled.
+    body_mask_mode: BodyMaskMode,
     pub body_mask_stats: BodyMaskStats,
 }
 
@@ -206,7 +210,8 @@ pub struct BodyMaskStats {
     /// Scans dropped because the body could not be posed (no joint state yet).
     pub unposed: u64,
     pub points_in: u64,
-    pub points_removed: u64,
+    /// Points on the body: cut (filter) or labeled (label).
+    pub points_on_body: u64,
 }
 
 /// What a sensor other than the first IMU measured.
@@ -304,6 +309,7 @@ impl LioOdometry {
             deskewed: VecDeque::new(),
             longest_scan: 0.0,
             body_mask: None,
+            body_mask_mode: BodyMaskMode::Filter,
             body_mask_stats: BodyMaskStats::default(),
         }
         .with_lidar_waits()
@@ -999,11 +1005,11 @@ impl LioOdometry {
             }
             let masking = self.body_mask.is_some();
             match self.deskew(scan) {
-                Some((deskewed, removed)) => {
+                Some((deskewed, points_in, on_body)) => {
                     if masking {
                         self.body_mask_stats.scans += 1;
-                        self.body_mask_stats.points_in += (deskewed.points.len() + removed) as u64;
-                        self.body_mask_stats.points_removed += removed as u64;
+                        self.body_mask_stats.points_in += points_in as u64;
+                        self.body_mask_stats.points_on_body += on_body as u64;
                     }
                     self.deskewed.push_back(deskewed);
                 }
@@ -1014,9 +1020,9 @@ impl LioOdometry {
         self.deskew_pending = waiting;
     }
 
-    /// The scan moved to its end and, with a body mask, without the body; None when it can't be (no pose, or a
-    /// mask that can't be posed yet). Also how many body points it lost.
-    fn deskew(&self, scan: PendingDeskew) -> Option<(DeskewedScan, usize)> {
+    /// The scan moved to its end and, with a body mask, without the body (or with it labeled); None when it can't be
+    /// (no pose, or a mask that can't be posed yet). Also how many points it had and how many were on the body.
+    fn deskew(&self, scan: PendingDeskew) -> Option<(DeskewedScan, usize, usize)> {
         let (mount_rotation, mount_translation) = (*self.lidars.get(scan.lidar)?)?;
         let (end_rotation, end_position) = self.pose_at(scan.end)?;
         let to_end = end_rotation.inverse();
@@ -1039,16 +1045,19 @@ impl LioOdometry {
             body.push([at_end.x, at_end.y, at_end.z]);
             kept.push((*p, world, at_end));
         }
-        // the body is cut after deskewing, posed at the scan's end
-        let on_body = match &self.body_mask {
-            Some(mask) => mask.on_body(scan.end, &body).ok()?,
-            None => vec![false; kept.len()],
+        // the body is cut (or labeled) after deskewing, posed at the scan's end
+        let labels = match &self.body_mask {
+            Some(mask) => mask.labels(scan.end, &body).ok()?,
+            None => vec![0; kept.len()],
         };
-        let removed = on_body.iter().filter(|b| **b).count();
+        let points_in = kept.len();
+        let on_body = labels.iter().filter(|label| **label != 0).count();
+        let labeling = self.body_mask.is_some() && self.body_mask_mode == BodyMaskMode::Label;
         let to_lidar = mount_rotation.transpose();
-        let mut points = Vec::with_capacity(kept.len() - removed);
-        for ((p, world, at_end), on) in kept.into_iter().zip(on_body) {
-            if on {
+        let mut points = Vec::with_capacity(points_in);
+        let mut point_labels = Vec::new();
+        for ((p, world, at_end), label) in kept.into_iter().zip(labels) {
+            if label != 0 && !labeling {
                 continue;
             }
             let out = match frame {
@@ -1060,24 +1069,30 @@ impl LioOdometry {
                 position: [out.x as f32, out.y as f32, out.z as f32],
                 ..p
             });
+            if labeling {
+                point_labels.push(label);
+            }
         }
         let voxel = self.config.deskew.voxel;
         if voxel > 0.0 {
-            points = voxel_centroids(&points, voxel);
+            (points, point_labels) = voxel_by_label(&points, &point_labels, voxel);
         }
         Some((
             DeskewedScan {
                 lidar: scan.lidar,
                 stamp: scan.end,
                 points,
+                labels: point_labels,
             },
-            removed,
+            points_in,
+            on_body,
         ))
     }
 
-    /// Deskewed scans lose the body from here on (clouds in the body frame, which is the URDF root unless the mask says).
-    pub fn set_body_mask(&mut self, mask: BodyMask) {
+    /// Deskewed scans lose (Filter) or label (Label) the body from here on (clouds in the body frame, the USD root link unless the mask says).
+    pub fn set_body_mask(&mut self, mask: BodyMask, mode: BodyMaskMode) {
         self.body_mask = Some(mask);
+        self.body_mask_mode = mode;
     }
 
     /// A joint state (s, named positions) for posing the body mask; false when there is no mask or it was refused.
@@ -1277,6 +1292,25 @@ pub fn quaternion(m: &Matrix3<f64>) -> [f64; 4] {
     q
 }
 
+
+/// Voxel centroids per label (so a cube never mixes body and world), merged back in time order; no labels = one group.
+fn voxel_by_label(points: &[SurfacePoint], labels: &[u32], voxel: f32) -> (Vec<SurfacePoint>, Vec<u32>) {
+    if labels.is_empty() {
+        return (voxel_centroids(points, voxel), Vec::new());
+    }
+    let mut distinct: Vec<u32> = labels.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut merged: Vec<(SurfacePoint, u32)> = Vec::with_capacity(points.len());
+    for label in distinct {
+        let group: Vec<SurfacePoint> =
+            points.iter().zip(labels).filter(|(_, l)| **l == label).map(|(p, _)| *p).collect();
+        merged.extend(voxel_centroids(&group, voxel).into_iter().map(|p| (p, label)));
+    }
+    merged.sort_by(|a, b| a.0.time_ms.total_cmp(&b.0.time_ms));
+    merged.into_iter().unzip()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1368,17 +1402,25 @@ mod tests {
         let centre: [f64; 3] = std::array::from_fn(|i| (low[i] + high[i]) / 2.0);
         let size: [f64; 3] = std::array::from_fn(|i| high[i] - low[i] + 0.002);
         let inside = |p: &Vector3<f64>| (0..3).all(|i| (p[i] - centre[i]).abs() <= size[i] / 2.0);
-        let urdf = format!(
-            r#"<robot name="r"><link name="base"><collision><origin xyz="{} {} {}"/><geometry><box size="{} {} {}"/></geometry></collision></link></robot>"#,
+        let usda = format!(
+            r#"#usda 1.0
+def Xform "base" ( prepend apiSchemas = ["PhysicsRigidBodyAPI"] ) {{
+    def Cube "box" ( prepend apiSchemas = ["PhysicsCollisionAPI"] ) {{
+        double size = 1
+        double3 xformOp:translate = ({}, {}, {})
+        float3 xformOp:scale = ({}, {}, {})
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }}
+}}"#,
             centre[0], centre[1], centre[2], size[0], size[1], size[2]
         );
-        let body = urdf_body_filter::Body::from_urdf(&urdf, &urdf_body_filter::Options { padding_m: 0.0, links: None }).unwrap();
+        let body = usd_point_mask::Body::from_usd(&usda, &usd_point_mask::Options { padding_m: 0.0, links: None }).unwrap();
         let mut config = LioConfig::default();
         config.deskew.enabled = true;
         config.deskew.frame = DeskewFrame::Output;
         let mut lio = LioOdometry::new(config, Vec::new(), vec![LidarConfig::default()]);
         lio.set_lidar_mount(0, Matrix3::identity(), lever);
-        lio.set_body_mask(BodyMask::new(body, urdf_body_filter::Transform::IDENTITY, 5.0));
+        lio.set_body_mask(BodyMask::new(body, usd_point_mask::Transform::IDENTITY, 5.0), BodyMaskMode::Filter);
         for i in 0..=20 {
             let t = begin + 0.005 * i as f64;
             lio.trajectory.push_back((t, yaw(t), moved(t)));
@@ -1412,23 +1454,48 @@ mod tests {
             let got = Vector3::new(p.position[0] as f64, p.position[1] as f64, p.position[2] as f64);
             assert!(!inside(&got), "{got} is on the body");
         }
-        assert_eq!(lio.body_mask_stats.points_removed, expected_cut as u64);
+        assert_eq!(lio.body_mask_stats.points_on_body, expected_cut as u64);
         assert_eq!(lio.body_mask_stats.scans, 1);
+        assert!(scans[0].labels.is_empty());
+        // labeling keeps every point and labels exactly the body's, which sit inside the box
+        lio.body_mask_mode = BodyMaskMode::Label;
+        lio.deskew_pending.push_back(pending());
+        lio.deskew_ready();
+        let labeled: Vec<DeskewedScan> = lio.take_deskewed().collect();
+        assert_eq!(labeled[0].points.len(), world.len());
+        assert_eq!(labeled[0].labels.len(), world.len());
+        assert_eq!(labeled[0].labels.iter().filter(|l| **l == 1).count(), expected_cut);
+        for (p, label) in labeled[0].points.iter().zip(&labeled[0].labels) {
+            let got = Vector3::new(p.position[0] as f64, p.position[1] as f64, p.position[2] as f64);
+            assert_eq!(*label == 1, inside(&got), "{got} labeled {label}");
+        }
     }
 
     /// A body whose joints have no state yet can't be posed: the scan is dropped (counted), not published uncut.
     #[test]
     fn body_mask_drops_scans_until_a_joint_state() {
-        let urdf = r#"<robot name="r"><link name="base"/>
-          <link name="leg"><collision><geometry><box size="0.2 0.2 1"/></geometry></collision></link>
-          <joint name="hip" type="revolute"><parent link="base"/><child link="leg"/><axis xyz="0 1 0"/>
-            <limit lower="-3" upper="3" effort="1" velocity="1"/></joint></robot>"#;
-        let body = urdf_body_filter::Body::from_urdf(urdf, &urdf_body_filter::Options { padding_m: 0.0, links: None }).unwrap();
+        let usda = r#"#usda 1.0
+def Xform "robot" {
+    def Xform "base" ( prepend apiSchemas = ["PhysicsRigidBodyAPI"] ) {}
+    def Xform "leg" ( prepend apiSchemas = ["PhysicsRigidBodyAPI"] ) {
+        def Cube "box" ( prepend apiSchemas = ["PhysicsCollisionAPI"] ) {
+            double size = 1
+            float3 xformOp:scale = (0.2, 0.2, 1)
+            uniform token[] xformOpOrder = ["xformOp:scale"]
+        }
+    }
+    def PhysicsRevoluteJoint "hip" {
+        uniform token physics:axis = "Y"
+        rel physics:body0 = </robot/base>
+        rel physics:body1 = </robot/leg>
+    }
+}"#;
+        let body = usd_point_mask::Body::from_usd(usda, &usd_point_mask::Options { padding_m: 0.0, links: None }).unwrap();
         let mut config = LioConfig::default();
         config.deskew.enabled = true;
         let mut lio = LioOdometry::new(config, Vec::new(), vec![LidarConfig::default()]);
         lio.set_lidar_mount(0, Matrix3::identity(), Vector3::zeros());
-        lio.set_body_mask(BodyMask::new(body, urdf_body_filter::Transform::IDENTITY, 5.0));
+        lio.set_body_mask(BodyMask::new(body, usd_point_mask::Transform::IDENTITY, 5.0), BodyMaskMode::Filter);
         lio.trajectory.push_back((0.0, UnitQuaternion::identity(), Vector3::zeros()));
         lio.trajectory.push_back((1.0, UnitQuaternion::identity(), Vector3::zeros()));
         let scan = |begin: f64| PendingDeskew {

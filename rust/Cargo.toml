@@ -12,7 +12,7 @@ repository = "https://github.com/dimensionalOS/dimSLAM"
 
 [dependencies]
 cu_vslam_rs = "0.2.0"
-urdf-body-filter = { git = "https://github.com/jeff-hykin/urdf-body-filter-rust", rev = "e0e9b0580ebd188e87a8401c1929f0936959e6ef" }
+usd-point-mask = { git = "https://github.com/jeff-hykin/usd-point-mask-rust", rev = "39b8614909899dab0c33462f4cd2a1a0381efa51" }
 nalgebra = "0.35"
 tracing = "0.1"
 serde = { version = "1", features = ["derive"] }

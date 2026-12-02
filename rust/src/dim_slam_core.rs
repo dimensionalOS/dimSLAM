@@ -140,6 +140,8 @@ pub struct DeskewedCloud {
     /// Index of its lidar in `lidars`, and that lidar's frame.
     pub lidar: usize,
     pub lidar_frame_id: String,
+    /// With a labeling body mask: each point's body label (0 = off the body; k = the mask's k-th label name), else empty.
+    pub labels: Vec<u32>,
 }
 
 /// A source's running state: its previous message (for its steps) and, for a `pose` source,
@@ -672,14 +674,15 @@ impl DimSlamCore {
                     intensities: scan.points.iter().map(|p| p.reflectivity).collect(),
                     lidar: scan.lidar,
                     lidar_frame_id,
+                    labels: scan.labels,
                 }
             })
             .collect()
     }
 
-    /// Cuts the robot's body from every deskewed scan, posed at the scan's end by the joint states.
-    pub fn set_body_mask(&mut self, mask: urdf_body_filter::BodyMask) {
-        self.odometry.set_body_mask(mask);
+    /// Cuts (Filter) or labels (Label) the robot's body in every deskewed scan, posed at the scan's end by the joint states.
+    pub fn set_body_mask(&mut self, mask: usd_point_mask::BodyMask, mode: usd_point_mask::Mode) {
+        self.odometry.set_body_mask(mask, mode);
     }
 
     /// One joint state (stamp in ns) for the body mask; false when it holds nothing usable.
