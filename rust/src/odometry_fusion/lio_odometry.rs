@@ -212,6 +212,9 @@ pub struct BodyMaskStats {
     pub points_in: u64,
     /// Points on the body: cut (filter) or labeled (label).
     pub points_on_body: u64,
+    /// Body points cut from the scans the filter matches (in either mode), and scans it skipped for an unposable body.
+    pub filter_points_cut: u64,
+    pub filter_scans_unposed: u64,
 }
 
 /// What a sensor other than the first IMU measured.
@@ -723,7 +726,30 @@ impl LioOdometry {
         let Some(config) = self.lidar_configs.get(lidar) else {
             return;
         };
-        let points = surface_points(scan, config.min_range, config.keep_every, config.duplicate_tolerance);
+        let mut points = surface_points(scan, config.min_range, config.keep_every, config.duplicate_tolerance);
+        // the filter never matches the robot's own body (legs move with it, not the world)
+        if let Some(mask) = &self.body_mask {
+            let Some(Some((mount_rotation, mount_translation))) = self.lidars.get(lidar).copied() else {
+                return;
+            };
+            let stamp = ros_seconds(scan.timestamp_ns as u64 as f64 / 1e9);
+            let in_body: Vec<[f64; 3]> = points
+                .iter()
+                .map(|p| {
+                    let lidar_point = Vector3::new(p.position[0] as f64, p.position[1] as f64, p.position[2] as f64);
+                    let body = mount_rotation * lidar_point + mount_translation;
+                    [body.x, body.y, body.z]
+                })
+                .collect();
+            let Ok(on_body) = mask.on_body(stamp, &in_body) else {
+                self.body_mask_stats.filter_scans_unposed += 1;
+                return;
+            };
+            let before = points.len();
+            let mut flags = on_body.into_iter();
+            points.retain(|_| !flags.next().unwrap_or(false));
+            self.body_mask_stats.filter_points_cut += (before - points.len()) as u64;
+        }
         if self.config.deskew.enabled && self.map_ready {
             let all = surface_points(scan, config.min_range, 1, config.duplicate_tolerance);
             let begin = ros_seconds(scan.timestamp_ns as u64 as f64 / 1e9);
@@ -1468,6 +1494,42 @@ def Xform "base" ( prepend apiSchemas = ["PhysicsRigidBodyAPI"] ) {{
         for (p, label) in labeled[0].points.iter().zip(&labeled[0].labels) {
             let got = Vector3::new(p.position[0] as f64, p.position[1] as f64, p.position[2] as f64);
             assert_eq!(*label == 1, inside(&got), "{got} labeled {label}");
+        }
+    }
+
+    /// The filter's own scans lose the body too, in either mode: points in a box ahead of the lidar never reach it.
+    #[test]
+    fn body_mask_cuts_the_scans_the_filter_matches() {
+        let usda = r#"#usda 1.0
+def Xform "base" ( prepend apiSchemas = ["PhysicsRigidBodyAPI"] ) {
+    def Cube "box" ( prepend apiSchemas = ["PhysicsCollisionAPI"] ) {
+        double size = 1
+        double3 xformOp:translate = (2, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}"#;
+        for mode in [BodyMaskMode::Filter, BodyMaskMode::Label] {
+            let body = usd_point_mask::Body::from_usd(usda, &usd_point_mask::Options { padding_m: 0.0, links: None }).unwrap();
+            // every point kept, so the cut is exactly the box's
+            let lidar = LidarConfig { keep_every: 1, ..LidarConfig::default() };
+            let mut lio = LioOdometry::new(LioConfig::default(), Vec::new(), vec![lidar]);
+            lio.set_lidar_mount(0, Matrix3::identity(), Vector3::zeros());
+            lio.set_body_mask(BodyMask::new(body, usd_point_mask::Transform::IDENTITY, 5.0), mode);
+            // points at x = 0.6..5.9 m every 0.1 m: the box holds x in [1.5, 2.5]
+            let points: Vec<[f32; 3]> = (0..60).map(|i| [0.6 + 0.1 * i as f32, 0.0, 0.0]).collect();
+            let on_box = points.iter().filter(|p| (1.5..=2.5).contains(&(p[0] as f64))).count();
+            let scan = LidarScan {
+                timestamp_ns: 1_000_000_000,
+                frame_id: "lidar".into(),
+                offsets_ns: vec![0; points.len()],
+                points,
+                tags: Vec::new(),
+                intensities: Vec::new(),
+            };
+            lio.push_scan(0, &scan);
+            let cut = lio.body_mask_stats.filter_points_cut as usize;
+            assert!(cut + 1 >= on_box && cut <= on_box, "{mode:?}: cut {cut}, box holds {on_box}");
+            assert!(cut > 0);
         }
     }
 
