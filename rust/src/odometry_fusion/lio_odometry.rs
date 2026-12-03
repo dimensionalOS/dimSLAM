@@ -124,6 +124,76 @@ pub struct DeskewedScan {
     pub labels: Vec<u32>,
 }
 
+/// The filter's recent states, oldest first, for reading its pose at any instant cheaply.
+#[derive(Clone, Debug, Default)]
+pub struct StateHistory {
+    states: VecDeque<LioPose>,
+}
+
+impl StateHistory {
+    /// The body's pose at `t` (s), a linear reading of the filter's recent states (cheap enough for any rate):
+    /// between two kept states, interpolated; past the newest, carried on by its velocity and angular velocity.
+    /// None before the filter has a state, or before the kept history.
+    pub fn location_at(&self, t: f64) -> Option<LioPose> {
+        if !t.is_finite() {
+            return None;
+        }
+        let newest = self.states.back()?;
+        if t <= newest.stamp {
+            return self.interpolated(t);
+        }
+        let dt = t - newest.stamp;
+        let rotation = UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
+            newest.quaternion[3],
+            newest.quaternion[0],
+            newest.quaternion[1],
+            newest.quaternion[2],
+        ));
+        // angular velocity is in the body frame, velocity in the world's
+        let turned = rotation * UnitQuaternion::from_scaled_axis(newest.angular_velocity * dt);
+        Some(LioPose {
+            stamp: t,
+            position: newest.position + newest.velocity * dt,
+            quaternion: [turned.i, turned.j, turned.k, turned.w],
+            ..*newest
+        })
+    }
+
+    /// The pose at `t` between the two kept states around it (position and velocities linear, rotation slerped).
+    fn interpolated(&self, t: f64) -> Option<LioPose> {
+        let after = self.states.partition_point(|pose| pose.stamp < t);
+        let next = self.states.get(after)?;
+        let Some(previous) = after.checked_sub(1).and_then(|i| self.states.get(i)) else {
+            return (next.stamp == t).then(|| next.clone());
+        };
+        let span = next.stamp - previous.stamp;
+        let along = if span > 0.0 { (t - previous.stamp) / span } else { 1.0 };
+        let rotation = |q: &[f64; 4]| UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(q[3], q[0], q[1], q[2]));
+        let between = rotation(&previous.quaternion).slerp(&rotation(&next.quaternion), along);
+        Some(LioPose {
+            stamp: t,
+            position: previous.position.lerp(&next.position, along),
+            quaternion: [between.i, between.j, between.k, between.w],
+            velocity: previous.velocity.lerp(&next.velocity, along),
+            angular_velocity: previous.angular_velocity.lerp(&next.angular_velocity, along),
+        })
+    }
+
+    /// Adds `pose`, dropping what is older than `keep_s` before it.
+    pub fn record(&mut self, pose: LioPose, keep_s: f64) {
+        let now = pose.stamp;
+        self.states.push_back(pose);
+        while self.states.front().is_some_and(|kept| kept.stamp < now - keep_s) {
+            self.states.pop_front();
+        }
+    }
+
+    /// The newest state's instant (s), None before any.
+    pub fn newest(&self) -> Option<f64> {
+        self.states.back().map(|pose| pose.stamp)
+    }
+}
+
 /// The pose published for one scan.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LioPose {
@@ -173,7 +243,7 @@ pub struct LioOdometry {
     rate: (Vector3<f64>, Vector3<f64>),
     rate_at: f64,
     /// The filter's state at each instant it was moved to by a scan, oldest first, `history_s` long.
-    history: VecDeque<LioPose>,
+    history: StateHistory,
     /// Per point slot, across scans.
     pub world: Vec<SurfacePoint>,
     pub neighbors: Vec<Vec<SurfacePoint>>,
@@ -301,7 +371,7 @@ impl LioOdometry {
             covariance_at: 0.0,
             rate: (Vector3::zeros(), Vector3::zeros()),
             rate_at: 0.0,
-            history: VecDeque::new(),
+            history: StateHistory::default(),
             world: Vec::new(),
             neighbors: Vec::new(),
             used: Vec::new(),
@@ -566,61 +636,20 @@ impl LioOdometry {
         out
     }
 
-    /// The body's pose at `t` (s), a linear reading of the filter's recent states (cheap enough for any rate):
-    /// between two kept states, interpolated; past the newest, carried on by its velocity and angular velocity.
-    /// None before the filter has a state, or before the kept history.
+    /// The body's pose at `t` (s): see `StateHistory::location_at`.
     pub fn location_at(&self, t: f64) -> Option<LioPose> {
-        if !t.is_finite() {
-            return None;
-        }
-        let newest = self.history.back()?;
-        if t <= newest.stamp {
-            return self.interpolated(t);
-        }
-        let dt = t - newest.stamp;
-        let rotation = UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
-            newest.quaternion[3],
-            newest.quaternion[0],
-            newest.quaternion[1],
-            newest.quaternion[2],
-        ));
-        // angular velocity is in the body frame, velocity in the world's
-        let turned = rotation * UnitQuaternion::from_scaled_axis(newest.angular_velocity * dt);
-        Some(LioPose {
-            stamp: t,
-            position: newest.position + newest.velocity * dt,
-            quaternion: [turned.i, turned.j, turned.k, turned.w],
-            ..*newest
-        })
+        self.history.location_at(t)
     }
 
-    /// The pose at `t` between the two kept states around it (position and velocities linear, rotation slerped).
-    fn interpolated(&self, t: f64) -> Option<LioPose> {
-        let after = self.history.partition_point(|pose| pose.stamp < t);
-        let next = self.history.get(after)?;
-        let Some(previous) = after.checked_sub(1).and_then(|i| self.history.get(i)) else {
-            return (next.stamp == t).then(|| next.clone());
-        };
-        let span = next.stamp - previous.stamp;
-        let along = if span > 0.0 { (t - previous.stamp) / span } else { 1.0 };
-        let rotation = |q: &[f64; 4]| UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(q[3], q[0], q[1], q[2]));
-        let between = rotation(&previous.quaternion).slerp(&rotation(&next.quaternion), along);
-        Some(LioPose {
-            stamp: t,
-            position: previous.position.lerp(&next.position, along),
-            quaternion: [between.i, between.j, between.k, between.w],
-            velocity: previous.velocity.lerp(&next.velocity, along),
-            angular_velocity: previous.angular_velocity.lerp(&next.angular_velocity, along),
-        })
+    /// The filter's recent states, which `location_at` reads; a clone answers the same without the filter.
+    pub fn history(&self) -> &StateHistory {
+        &self.history
     }
 
     /// Keeps the state at `now` for `location_at`, dropping what is older than `history_s` before it.
     fn record_history(&mut self, now: f64) {
         let pose = self.pose(now);
-        self.history.push_back(pose);
-        while self.history.front().is_some_and(|pose| pose.stamp < now - self.config.history_s) {
-            self.history.pop_front();
-        }
+        self.history.record(pose, self.config.history_s);
     }
 
     /// Moves the state, and the covariance, forward to `stamp`.
@@ -1820,7 +1849,8 @@ def Xform "robot" {
             velocity: Vector3::new(2.0, 0.0, 0.0),
             angular_velocity: Vector3::new(0.0, 0.0, 1.0),
         };
-        lio.history.extend([state(1.0, 0.0), state(1.1, 0.2)]);
+        lio.history.record(state(1.0, 0.0), 1.0);
+        lio.history.record(state(1.1, 0.2), 1.0);
         // between two kept states: linear, at the instant asked
         let between = lio.location_at(1.05).expect("between");
         assert_eq!(between.stamp, 1.05);

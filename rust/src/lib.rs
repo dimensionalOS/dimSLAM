@@ -55,7 +55,7 @@ pub mod types;
 
 pub use cuvslam_odometry::{CameraConfig, CuvslamCore, CuvslamOdometryConfig};
 pub use usd_point_mask;
-pub use dim_slam_core::{DeskewedCloud, DimSlamCore, DimSlamCoreConfig};
+pub use dim_slam_core::{DeskewedCloud, DimSlamCore, DimSlamCoreConfig, Locator};
 pub use odometry_fusion::{
     DeskewConfig, DeskewFrame, ImuConfig, InitialStds, LidarConfig, MapConfig, ProcessNoise,
     SourceConfig, SourceKind,

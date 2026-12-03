@@ -653,11 +653,25 @@ impl DimSlamCore {
         }
     }
 
-    /// The body's estimate at `timestamp_ns` from all the filter knows (see `LioOdometry::location_at`), at any
-    /// rate a caller wants; None before the filter has a pose, past the kept history, or past max_position_m.
+    /// The body's estimate at `timestamp_ns` (see `StateHistory::location_at`), at any rate a caller wants; None
+    /// before the filter has a state, before the kept history, or past max_position_m.
     pub fn location_at(&self, timestamp_ns: i64) -> Option<OdometryEstimate> {
-        let pose = self.odometry.location_at(timestamp_ns as f64 * 1e-9)?;
-        self.publishable(&pose).then(|| estimate(&pose, &self.odom_frame_id, &self.output_frame_id))
+        self.locator().location_at(timestamp_ns)
+    }
+
+    /// What `location_at` reads, apart from the filter: hand a clone to a thread that must never wait on it.
+    pub fn locator(&self) -> Locator {
+        Locator {
+            history: self.odometry.history().clone(),
+            odom_frame_id: self.odom_frame_id.clone(),
+            output_frame_id: self.output_frame_id.clone(),
+            max_position_m: self.max_position_m,
+        }
+    }
+
+    /// The newest kept state's instant (s): a locator taken at another one is out of date.
+    pub fn newest_state(&self) -> Option<f64> {
+        self.odometry.history().newest()
     }
 
     /// Whether `pose` may go out: not when the filter has run past max_position_m (likely diverged) or is NaN.
@@ -717,6 +731,27 @@ impl DimSlamCore {
 
     pub fn body_mask_stats(&self) -> crate::odometry_fusion::lio_odometry::BodyMaskStats {
         self.odometry.body_mask_stats
+    }
+}
+
+/// The filter's recent states and its frames: `location_at` without the filter.
+#[derive(Clone, Debug, Default)]
+pub struct Locator {
+    history: crate::odometry_fusion::lio_odometry::StateHistory,
+    odom_frame_id: String,
+    output_frame_id: String,
+    max_position_m: f64,
+}
+
+impl Locator {
+    /// The body's estimate at `timestamp_ns`; None before any state, before the kept history, or past max_position_m.
+    pub fn location_at(&self, timestamp_ns: i64) -> Option<OdometryEstimate> {
+        let pose = self.history.location_at(timestamp_ns as f64 * 1e-9)?;
+        let distance = pose.position.norm();
+        if self.max_position_m > 0.0 && (distance.is_nan() || distance > self.max_position_m) {
+            return None;
+        }
+        Some(estimate(&pose, &self.odom_frame_id, &self.output_frame_id))
     }
 }
 
