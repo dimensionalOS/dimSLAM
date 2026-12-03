@@ -655,7 +655,7 @@ impl DimSlamCore {
 
     /// The body's estimate at `timestamp_ns` from all the filter knows (see `LioOdometry::location_at`), at any
     /// rate a caller wants; None before the filter has a pose, past the kept history, or past max_position_m.
-    pub fn location_at(&mut self, timestamp_ns: i64) -> Option<OdometryEstimate> {
+    pub fn location_at(&self, timestamp_ns: i64) -> Option<OdometryEstimate> {
         let pose = self.odometry.location_at(timestamp_ns as f64 * 1e-9)?;
         self.publishable(&pose).then(|| estimate(&pose, &self.odom_frame_id, &self.output_frame_id))
     }
