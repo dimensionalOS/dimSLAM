@@ -256,6 +256,9 @@ pub struct DeskewConfig {
     pub frame: DeskewFrame,
     /// m: one point per cube of this side; 0 keeps every point.
     pub voxel: f32,
+    /// Deskew a scan once the IMU has passed its end, its poses past the filter's newest carried on by that state's
+    /// velocity and angular velocity; off waits for the filter to pass the scan, which can be a scan later.
+    pub ahead_of_filter: bool,
 }
 
 impl Default for DeskewConfig {
@@ -264,6 +267,7 @@ impl Default for DeskewConfig {
             enabled: false,
             frame: DeskewFrame::Output,
             voxel: 0.0,
+            ahead_of_filter: false,
         }
     }
 }
