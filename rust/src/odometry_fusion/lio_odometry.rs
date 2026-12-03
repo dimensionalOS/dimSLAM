@@ -441,9 +441,6 @@ impl LioOdometry {
         }
         if imu == 0 {
             self.sync.push_imu(stamp, gyro, accel);
-            if self.config.deskew.enabled && self.config.deskew.ahead_of_filter {
-                self.deskew_ready();
-            }
         } else {
             self.push_measured(stamp, usize::MAX, Motion::Imu(imu, gyro, accel));
         }
@@ -857,6 +854,7 @@ impl LioOdometry {
                 end,
                 points: all,
             });
+            self.deskew_ready();
         }
         self.sync.push_scan(lidar, scan.timestamp_ns as u64, points);
     }
@@ -1098,14 +1096,12 @@ impl LioOdometry {
 
     /// The filter's pose at `t` (world from body), between the two recorded around it.
     fn pose_at(&self, t: f64) -> Option<(UnitQuaternion<f64>, Vector3<f64>)> {
-        if self.config.deskew.ahead_of_filter {
-            if let Some(&(newest, rotation, position)) = self.trajectory.back() {
-                if t > newest {
-                    // the newest filtered state carried on by its own velocity (world) and angular velocity (body)
-                    let x = &self.filter.x;
-                    let dt = t - newest;
-                    return Some((rotation * UnitQuaternion::from_scaled_axis(x.angular_velocity * dt), position + x.velocity * dt));
-                }
+        if let Some(&(newest, rotation, position)) = self.trajectory.back() {
+            if t > newest {
+                // the newest filtered state carried on by its own velocity (world) and angular velocity (body)
+                let x = &self.filter.x;
+                let dt = t - newest;
+                return Some((rotation * UnitQuaternion::from_scaled_axis(x.angular_velocity * dt), position + x.velocity * dt));
             }
         }
         let after = self.trajectory.partition_point(|(at, _, _)| *at < t);
@@ -1120,23 +1116,13 @@ impl LioOdometry {
         Some((q0.slerp(q1, along), p0 + (p1 - p0) * along))
     }
 
-    /// Deskews each waiting scan the filter has passed the end of; one too old for the
-    /// trajectory (taken before the filter started) is dropped, and a point before its first
-    /// pose takes that pose.
+    /// Deskews each waiting scan now; one too old for the trajectory (taken before the filter started) is dropped.
     fn deskew_ready(&mut self) {
-        let (Some(&(first, _, _)), Some(&(filtered, _, _))) =
-            (self.trajectory.front(), self.trajectory.back())
-        else {
+        // every scan is deskewed as it lands: past the filter's newest state, its poses are carried on by it
+        let Some(&(first, _, _)) = self.trajectory.front() else {
             return;
         };
-        // ahead of the filter, a scan is ready once the IMU has passed its end
-        let newest = if self.config.deskew.ahead_of_filter { filtered.max(self.sync.newest_imu()) } else { filtered };
-        let mut waiting = VecDeque::with_capacity(self.deskew_pending.len());
         while let Some(scan) = self.deskew_pending.pop_front() {
-            if scan.end > newest {
-                waiting.push_back(scan);
-                continue;
-            }
             if scan.end < first {
                 continue;
             }
@@ -1154,7 +1140,6 @@ impl LioOdometry {
                 None => {}
             }
         }
-        self.deskew_pending = waiting;
     }
 
     /// The scan moved to its end and, with a body mask, without the body (or with it labeled); None when it can't be
@@ -1644,40 +1629,31 @@ def Xform "base" ( prepend apiSchemas = ["PhysicsRigidBodyAPI"] ) {
         }
     }
 
-    /// Ahead of the filter: a scan the filter has not reached is deskewed once the IMU passes its end, the poses past
-    /// the filter's newest carried on by its velocity; without it the scan waits for the filter.
+    /// A scan is deskewed as it lands, before the filter reaches it: the poses past the filter's newest carried on by
+    /// its velocity.
     #[test]
-    fn deskew_ahead_of_filter_goes_once_the_imu_passes_the_scan_end() {
-        for ahead in [false, true] {
-            let mut config = LioConfig::default();
-            config.deskew.enabled = true;
-            config.deskew.frame = DeskewFrame::Odom;
-            config.deskew.ahead_of_filter = ahead;
-            let mut lio = LioOdometry::new(config, Vec::new(), vec![LidarConfig::default()]);
-            lio.set_lidar_mount(0, Matrix3::identity(), Vector3::zeros());
-            // the filter has fused up to 0.5 s, still, then moving at 1 m/s along x
-            lio.trajectory.push_back((0.0, UnitQuaternion::identity(), Vector3::zeros()));
-            lio.trajectory.push_back((0.5, UnitQuaternion::identity(), Vector3::zeros()));
-            lio.filter.x.velocity = Vector3::new(1.0, 0.0, 0.0);
-            // a scan from 0.7 to 0.8 s, and the IMU already at 0.9 s
-            lio.deskew_pending.push_back(PendingDeskew {
-                lidar: 0,
-                begin: 0.7,
-                end: 0.8,
-                points: vec![SurfacePoint { position: [2.0, 0.0, 0.0], reflectivity: 0.0, time_ms: 100.0 }],
-            });
-            lio.sync.push_imu(0.9, Vector3::zeros(), Vector3::new(0.0, 0.0, 1.0));
-            lio.deskew_ready();
-            let scans: Vec<DeskewedScan> = lio.take_deskewed().collect();
-            if !ahead {
-                assert!(scans.is_empty(), "the filter has not reached the scan");
-                continue;
-            }
-            assert_eq!(scans.len(), 1);
-            // the point at 0.8 s, 0.3 s past the filter's newest at 1 m/s: 2 m + 0.3 m in the world
-            let x = scans[0].points[0].position[0];
-            assert!((x - 2.3).abs() < 1e-5, "{x}");
-        }
+    fn deskew_goes_as_the_scan_lands() {
+        let mut config = LioConfig::default();
+        config.deskew.enabled = true;
+        config.deskew.frame = DeskewFrame::Odom;
+        let mut lio = LioOdometry::new(config, Vec::new(), vec![LidarConfig::default()]);
+        lio.set_lidar_mount(0, Matrix3::identity(), Vector3::zeros());
+        // the filter has fused up to 0.5 s, still, then moving at 1 m/s along x
+        lio.trajectory.push_back((0.0, UnitQuaternion::identity(), Vector3::zeros()));
+        lio.trajectory.push_back((0.5, UnitQuaternion::identity(), Vector3::zeros()));
+        lio.filter.x.velocity = Vector3::new(1.0, 0.0, 0.0);
+        lio.deskew_pending.push_back(PendingDeskew {
+            lidar: 0,
+            begin: 0.7,
+            end: 0.8,
+            points: vec![SurfacePoint { position: [2.0, 0.0, 0.0], reflectivity: 0.0, time_ms: 100.0 }],
+        });
+        lio.deskew_ready();
+        // the point at 0.8 s, 0.3 s past the filter's newest at 1 m/s, is 2.3 m out
+        let scans: Vec<DeskewedScan> = lio.take_deskewed().collect();
+        assert_eq!(scans.len(), 1);
+        let x = scans[0].points[0].position[0];
+        assert!((x - 2.3).abs() < 1e-5, "{x}");
     }
 
     /// A body whose joints have no state yet can't be posed: the scan is dropped (counted), not published uncut.
