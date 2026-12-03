@@ -45,9 +45,8 @@ pub struct LioConfig {
     /// axis to zero with this variance (dimSLAM main's `per_dimension_error_variance`).
     pub zero_twist: [f64; 6],
     pub deskew: DeskewConfig,
-    /// With lidars: also forecast the pose to every Nth first-IMU sample between scans (0 never), from a copy of
-    /// the state, so poses come at a chosen fraction of the IMU's rate rather than the lidars'.
-    pub forecast_every_imu: u32,
+    /// s of the filter's past states kept for `location_at` to interpolate between.
+    pub history_s: f64,
 }
 
 impl Default for LioConfig {
@@ -60,7 +59,8 @@ impl Default for LioConfig {
             outlier_gate: -1.0,
             zero_twist: [0.0; 6],
             deskew: DeskewConfig::default(),
-            forecast_every_imu: 0,
+            // a second: a sweep's worth of lag many times over
+            history_s: 1.0,
         }
     }
 }
@@ -172,8 +172,8 @@ pub struct LioOdometry {
     /// The first IMU's sample the filter is between, and its stamp.
     rate: (Vector3<f64>, Vector3<f64>),
     rate_at: f64,
-    /// First-IMU samples since the last forecast.
-    imu_since_forecast: u32,
+    /// The filter's state at each instant it was moved to by a scan, oldest first, `history_s` long.
+    history: VecDeque<LioPose>,
     /// Per point slot, across scans.
     pub world: Vec<SurfacePoint>,
     pub neighbors: Vec<Vec<SurfacePoint>>,
@@ -301,7 +301,7 @@ impl LioOdometry {
             covariance_at: 0.0,
             rate: (Vector3::zeros(), Vector3::zeros()),
             rate_at: 0.0,
-            imu_since_forecast: 0,
+            history: VecDeque::new(),
             world: Vec::new(),
             neighbors: Vec::new(),
             used: Vec::new(),
@@ -371,7 +371,6 @@ impl LioOdometry {
         }
         if imu == 0 {
             self.sync.push_imu(stamp, gyro, accel);
-            self.imu_since_forecast = self.imu_since_forecast.saturating_add(1);
         } else {
             self.push_measured(stamp, usize::MAX, Motion::Imu(imu, gyro, accel));
         }
@@ -567,23 +566,20 @@ impl LioOdometry {
         out
     }
 
-    /// With lidars, once `forecast_every_imu` first-IMU samples have come since the last: the pose at the newest
-    /// sample, the samples since the state's instant taken as `catch_up_imu` takes them, on a copy of the state that
-    /// is put back after, so the next scan corrects the filter as if no forecast was made.
-    pub fn forecast(&mut self) -> Option<LioPose> {
-        let every = self.config.forecast_every_imu;
-        if every == 0 || self.lidars.is_empty() || self.first_scan || !self.map_ready || self.imu_since_forecast < every {
+    /// The body's pose at `t` (s) from all the filter knows: between two past states, interpolated; past the
+    /// newest, the state carried forward on a copy through the first IMU's samples up to `t`, then by its own
+    /// motion to `t` (the filter itself is left as it was). None before the filter has a pose, or before history.
+    pub fn location_at(&mut self, t: f64) -> Option<LioPose> {
+        if self.first_scan || (!self.lidars.is_empty() && !self.map_ready) || !t.is_finite() {
             return None;
         }
-        let newest = self.sync.newest_imu();
-        if newest <= self.state_at {
-            return None;
+        if t <= self.state_at {
+            return self.interpolated(t);
         }
-        self.imu_since_forecast = 0;
         let saved = (self.filter.clone(), self.rate, self.rate_at, self.state_at, self.covariance_at);
         let samples: Vec<StampedImu> = std::iter::once(self.sync.imu_after)
             .chain(self.sync.imus.iter().copied())
-            .filter(|sample| sample.stamp > self.state_at && sample.stamp <= newest)
+            .filter(|sample| sample.stamp > self.state_at && sample.stamp <= t)
             .collect();
         for sample in samples {
             let previous = (self.rate_at, self.rate.0);
@@ -598,9 +594,40 @@ impl LioOdometry {
                 self.update_first_imu(previous);
             }
         }
-        let pose = self.pose(ros_seconds(newest));
+        // past the newest sample: the state's own velocities carry it the rest of the way
+        self.filter.predict(t - self.state_at, &self.noise, true, false);
+        let pose = self.pose(t);
         (self.filter, self.rate, self.rate_at, self.state_at, self.covariance_at) = saved;
         Some(pose)
+    }
+
+    /// The pose at `t` between the two kept states around it (position and velocities linear, rotation slerped).
+    fn interpolated(&self, t: f64) -> Option<LioPose> {
+        let after = self.history.partition_point(|pose| pose.stamp < t);
+        let next = self.history.get(after)?;
+        let Some(previous) = after.checked_sub(1).and_then(|i| self.history.get(i)) else {
+            return (next.stamp == t).then(|| next.clone());
+        };
+        let span = next.stamp - previous.stamp;
+        let along = if span > 0.0 { (t - previous.stamp) / span } else { 1.0 };
+        let rotation = |q: &[f64; 4]| UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(q[3], q[0], q[1], q[2]));
+        let between = rotation(&previous.quaternion).slerp(&rotation(&next.quaternion), along);
+        Some(LioPose {
+            stamp: t,
+            position: previous.position.lerp(&next.position, along),
+            quaternion: [between.i, between.j, between.k, between.w],
+            velocity: previous.velocity.lerp(&next.velocity, along),
+            angular_velocity: previous.angular_velocity.lerp(&next.angular_velocity, along),
+        })
+    }
+
+    /// Keeps the state at `now` for `location_at`, dropping what is older than `history_s` before it.
+    fn record_history(&mut self, now: f64) {
+        let pose = self.pose(now);
+        self.history.push_back(pose);
+        while self.history.front().is_some_and(|pose| pose.stamp < now - self.config.history_s) {
+            self.history.pop_front();
+        }
     }
 
     /// Moves the state, and the covariance, forward to `stamp`.
@@ -863,6 +890,7 @@ impl LioOdometry {
             return None;
         }
         self.catch_up_imu(now);
+        self.record_history(now);
         Some(Some(self.pose(ros_seconds(now))))
     }
 
@@ -875,6 +903,7 @@ impl LioOdometry {
             self.covariance_at = self.state_at;
         }
         self.take_rates(f64::INFINITY);
+        self.record_history(self.state_at);
         Some(Some(self.pose(ros_seconds(newest.max(self.state_at)))))
     }
 
@@ -976,6 +1005,7 @@ impl LioOdometry {
             }
             start += run;
             self.record_trajectory(now);
+            self.record_history(now);
         }
         let pose = self.pose(ros_seconds(scan.end));
         self.deskew_ready();
@@ -1786,15 +1816,16 @@ def Xform "robot" {
     }
 
     #[test]
-    fn a_forecast_rides_the_imu_past_the_last_scan_without_moving_the_filter() {
-        let config = LioConfig { forecast_every_imu: 4, ..LioConfig::default() };
+    fn location_at_interpolates_the_past_and_rides_the_imu_ahead_without_moving_the_filter() {
         let mut lio = LioOdometry::new(
-            config,
+            LioConfig::default(),
             vec![ImuSetup::new(point_lio_imu(), [0.0001, 0.0001])],
             vec![LidarConfig::default()],
         );
         lio.set_imu_mount(0, Matrix3::identity(), Vector3::zeros());
         lio.set_lidar_mount(0, Matrix3::identity(), Vector3::zeros());
+        // nothing to say before the filter has a pose
+        assert!(lio.location_at(1.0).is_none());
         let sweep = room_sweep(Vector3::new(0.3, -0.2, 0.0), 0.5);
         let scan = |start_s: f64| LidarScan {
             timestamp_ns: (start_s * 1e9).round() as i64,
@@ -1813,23 +1844,21 @@ def Xform "robot" {
             lio.push_scan(0, &scan(begin));
             while lio.step().is_some() {}
         }
-        // a forecast resets the count: the next needs 4 more samples
-        let _ = lio.forecast();
-        assert!(lio.forecast().is_none());
         let before = lio.state().clone();
-        let mut newest = 0.0;
-        for _ in 0..4 {
-            lio.push_imu(0, imu_t, Vector3::zeros(), Vector3::new(0.0, 0.0, 1.0));
-            newest = imu_t;
-            imu_t += 0.005;
-        }
-        let pose = lio.forecast().expect("4 samples past the state");
-        assert!((pose.stamp - ros_seconds(newest)).abs() < 1e-9, "{} vs {newest}", pose.stamp);
-        assert!(pose.position.norm() < 0.05, "{}", pose.position);
-        assert_eq!(lio.state(), &before, "the forecast must leave the filter as it was");
-        // off by default
-        let mut quiet = LioOdometry::new(LioConfig::default(), Vec::new(), vec![LidarConfig::default()]);
-        assert!(quiet.forecast().is_none());
+        let now = lio.state_at;
+        // the past: between kept states, at the very instant asked
+        let past = lio.location_at(now - 0.05).expect("within history");
+        assert_eq!(past.stamp, now - 0.05);
+        assert!(past.position.norm() < 0.05, "{}", past.position);
+        // ahead: through the queued IMU samples and past the newest, at the instant asked
+        let ahead_t = imu_t + 0.02;
+        let ahead = lio.location_at(ahead_t).expect("ahead of the state");
+        assert_eq!(ahead.stamp, ahead_t);
+        assert!(ahead.position.norm() < 0.05, "{}", ahead.position);
+        assert_eq!(lio.state(), &before, "location_at must leave the filter as it was");
+        assert_eq!(lio.state_at, now);
+        // before the kept history: nothing
+        assert!(lio.location_at(now - 10.0).is_none());
     }
 
     #[test]

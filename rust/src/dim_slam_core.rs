@@ -92,8 +92,6 @@ pub struct DimSlamCoreConfig {
     pub warn_throttle_s: f64,
     /// Each scan deskewed by the filter's own trajectory, read with `take_deskewed`. Off by default.
     pub deskew: DeskewConfig,
-    /// With lidars: also publish the pose forecast to every Nth IMU sample between scans (0 never).
-    pub forecast_every_imu: u32,
 }
 
 /// Defers to the tracker so a field's default cannot drift from the core that reads it.
@@ -128,7 +126,6 @@ impl Default for DimSlamCoreConfig {
             publish_every: 1,
             warn_throttle_s: 10.0,
             deskew: DeskewConfig::default(),
-            forecast_every_imu: 0,
         }
     }
 }
@@ -216,7 +213,6 @@ impl DimSlamCore {
         lio.outlier_gate = config.outlier_rejection_allowed_variance;
         lio.zero_twist = config.per_dimension_error_variance;
         lio.deskew = config.deskew.clone();
-        lio.forecast_every_imu = config.forecast_every_imu;
         lio.level = LevelConfig {
             gravity: config.initial_gravity_estimate,
             samples: config.imus.first().map_or(LevelConfig::default().samples, |imu| imu.init_samples),
@@ -645,7 +641,7 @@ impl DimSlamCore {
         );
     }
 
-    /// Runs the filter as far as its inputs reach, keeping every pose it publishes, then any forecast past them.
+    /// Runs the filter as far as its inputs reach, keeping every pose it publishes.
     fn drain(&mut self) {
         while let Some(published) = self.odometry.step() {
             let Some(pose) = published else { continue };
@@ -655,15 +651,18 @@ impl DimSlamCore {
             }
             self.keep(pose);
         }
-        if let Some(pose) = self.odometry.forecast() {
-            self.keep(pose);
-        }
     }
 
-    /// Keeps `pose` for publishing unless the filter has run past max_position_m.
-    fn keep(&mut self, pose: LioPose) {
+    /// The body's estimate at `timestamp_ns` from all the filter knows (see `LioOdometry::location_at`), at any
+    /// rate a caller wants; None before the filter has a pose, past the kept history, or past max_position_m.
+    pub fn location_at(&mut self, timestamp_ns: i64) -> Option<OdometryEstimate> {
+        let pose = self.odometry.location_at(timestamp_ns as f64 * 1e-9)?;
+        self.publishable(&pose).then(|| estimate(&pose, &self.odom_frame_id, &self.output_frame_id))
+    }
+
+    /// Whether `pose` may go out: not when the filter has run past max_position_m (likely diverged) or is NaN.
+    fn publishable(&self, pose: &LioPose) -> bool {
         let distance = pose.position.norm();
-        // a NaN distance (a diverged filter) is not published either
         if self.max_position_m > 0.0 && (distance.is_nan() || distance > self.max_position_m) {
             warn_throttled!(
                 distance_m = distance,
@@ -671,6 +670,14 @@ impl DimSlamCore {
                 "pose not published: the filter has run past max_position_m and likely \
                  diverged. Check max_position_m and the sensors' variances.",
             );
+            return false;
+        }
+        true
+    }
+
+    /// Keeps `pose` for publishing unless the filter has run past max_position_m.
+    fn keep(&mut self, pose: LioPose) {
+        if !self.publishable(&pose) {
             return;
         }
         self.published.push(estimate(&pose, &self.odom_frame_id, &self.output_frame_id));
