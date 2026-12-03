@@ -811,7 +811,8 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 [[package]]
 name = "usd-point-mask"
 version = "0.1.0"
-source = "git+https://github.com/jeff-hykin/usd-point-mask-rust?rev=39b8614909899dab0c33462f4cd2a1a0381efa51#39b8614909899dab0c33462f4cd2a1a0381efa51"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9dce34ad996489951d5e89801286d05fa69f6ba7f3b8c5e7f552b1dfc02cce7"
 dependencies = [
  "openusd",
  "openusd-schemas",
