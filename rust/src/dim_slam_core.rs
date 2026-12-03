@@ -179,7 +179,8 @@ pub struct DimSlamCore {
     focal_variance: Option<f64>,
     /// A mono tracker's translation has no scale.
     mono: bool,
-    newest: Option<OdometryEstimate>,
+    /// Every pose published since the last take, oldest first.
+    published: Vec<OdometryEstimate>,
 }
 
 impl DimSlamCore {
@@ -294,7 +295,7 @@ impl DimSlamCore {
             sources,
             focal_variance: None,
             mono,
-            newest: None,
+            published: Vec::new(),
         })
     }
 
@@ -446,14 +447,19 @@ impl DimSlamCore {
         self.drain();
     }
 
-    /// The newest pose the filter has published, once.
+    /// The newest pose the filter has published, once (the older ones since the last take are dropped).
     pub fn maybe_publish(&mut self) -> Option<OdometryEstimate> {
-        self.newest.take()
+        self.published.drain(..).last()
     }
 
     /// As `maybe_publish`: the filter publishes as its inputs move it, not on a timer.
     pub fn maybe_publish_at(&mut self, _now_ns: i64) -> Option<OdometryEstimate> {
-        self.newest.take()
+        self.maybe_publish()
+    }
+
+    /// Every pose the filter has published since the last take, oldest first (one step can publish several).
+    pub fn take_published(&mut self) -> Vec<OdometryEstimate> {
+        std::mem::take(&mut self.published)
     }
 
     pub fn report(&self) {
@@ -635,7 +641,7 @@ impl DimSlamCore {
         );
     }
 
-    /// Runs the filter as far as its inputs reach, keeping the newest pose it publishes.
+    /// Runs the filter as far as its inputs reach, keeping every pose it publishes.
     fn drain(&mut self) {
         while let Some(published) = self.odometry.step() {
             let Some(pose) = published else { continue };
@@ -654,7 +660,7 @@ impl DimSlamCore {
                 );
                 continue;
             }
-            self.newest = Some(estimate(&pose, &self.odom_frame_id, &self.output_frame_id));
+            self.published.push(estimate(&pose, &self.odom_frame_id, &self.output_frame_id));
         }
     }
 
@@ -799,7 +805,12 @@ mod tests {
                 &tf,
             );
         }
-        let estimate = slam.maybe_publish().expect("the wheels moved the filter");
+        // every pose since the last take comes out, oldest first, not just the newest
+        let poses = slam.take_published();
+        assert!(poses.len() > 1, "{} poses", poses.len());
+        assert!(poses.windows(2).all(|pair| pair[0].timestamp_ns < pair[1].timestamp_ns));
+        assert!(slam.maybe_publish().is_none());
+        let estimate = poses.last().cloned().expect("the wheels moved the filter");
         assert!(
             (estimate.twist.angular.z - 1.0).abs() < 0.05,
             "{}",
