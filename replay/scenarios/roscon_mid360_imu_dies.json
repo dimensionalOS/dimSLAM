@@ -1,0 +1,62 @@
+{
+ "name": "roscon_mid360_imu_dies",
+ "description": "roscon both IMUs, the Mid-360 IMU (first) silent from 100 s",
+ "recording": "roscon/roscon_jpeg.db",
+ "mode": "slam",
+ "tf_stream": "tf_static",
+ "tf_ignored_parents": [
+  "odom"
+ ],
+ "imus": [
+  {
+   "stream": "livox_imu",
+   "silent": [
+    100,
+    1000000000.0
+   ]
+  },
+  {
+   "stream": "realsense_imu",
+   "time_offset_seconds": -0.003
+  }
+ ],
+ "lidars": [
+  "livox_lidar"
+ ],
+ "reference": {
+  "stream": "pointlio_odometry",
+  "carry_to": "livox_imu_frame"
+ },
+ "rest": {
+  "stream": "pointlio_odometry",
+  "speed": 0.05,
+  "angular_speed": 0.05,
+  "min_seconds": 1.0,
+  "trim_seconds": 0.3
+ },
+ "config": {
+  "odom_frame_id": "odom",
+  "output_frame_id": "livox_imu_frame",
+  "imus": [
+   {
+    "frame_id": "livox_imu_frame"
+   },
+   {
+    "frame_id": "camera_imu_frame",
+    "gyro_variance": 0.0002,
+    "accel_variance": 0.02,
+    "gyro_clip": 17.45,
+    "accel_clip_g": 4.0
+   }
+  ],
+  "lidars": [
+   {
+    "frame_id": "livox_frame"
+   }
+  ]
+ },
+ "variants": {
+  "both_imus": {}
+ },
+ "expect": {}
+}

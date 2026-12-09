@@ -353,8 +353,12 @@ pub fn run(scenario: &Scenario, variant: &str, options: &ReplayOptions) -> Resul
             first_ts = record.ts;
         }
         last_ts = record.ts;
+        let since_first = record.ts - first_ts;
         for role in roles[record.stream].clone() {
             match role {
+                Role::Lidar(index) if scenario.lidars[index].silent_at(since_first) => {}
+                Role::Imu(index) if scenario.imus[index].silent_at(since_first) => {}
+                Role::Image(index) if scenario.images[index].silent_at(since_first) => {}
                 Role::Source(index) => {
                     match remap(&scenario.sources[index], lcm::odometry(&record.data)?, &tf) {
                         Ok(msg) => core.source(&msg, &tf),

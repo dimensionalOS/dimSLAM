@@ -77,6 +77,9 @@ pub enum SensorStream {
         /// scan with it: the scan as a lidar mounted there would have taken it.
         #[serde(default)]
         points_in: Option<String>,
+        /// [from, to] s after the replay's first message: the sensor delivers nothing then, as a dead one.
+        #[serde(default)]
+        silent: Option<[f64; 2]>,
     },
 }
 
@@ -113,6 +116,14 @@ impl SensorStream {
         match self {
             SensorStream::Name(_) => None,
             SensorStream::Spec { distortion_model, .. } => distortion_model.as_deref(),
+        }
+    }
+
+    /// Silent `seconds` after the replay's first message.
+    pub fn silent_at(&self, seconds: f64) -> bool {
+        match self {
+            SensorStream::Spec { silent: Some([from, to]), .. } => (*from..*to).contains(&seconds),
+            _ => false,
         }
     }
 

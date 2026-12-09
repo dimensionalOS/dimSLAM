@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use nalgebra::{Isometry3, Matrix3, Quaternion, Translation3, UnitQuaternion, Vector3};
 
+use std::collections::VecDeque;
+
 use crate::cuvslam_odometry::{CameraConfig, CuvslamCore, CuvslamOdometryConfig};
 use crate::odometry_fusion::lio_odometry::{
     point_lio_imu, DeskewedScan, ImuSetup, LioConfig, LioOdometry, LioPose,
@@ -20,6 +22,7 @@ use crate::odometry_fusion::{
 use crate::types::{
     CameraModel, ImageFrame, ImuSample, LidarScan, OdometryEstimate, PointCloud, TfLookup, Twist,
 };
+use crate::log::WaitBound;
 use crate::warn_throttled;
 
 /// The tracker's own drifting world frame: it never leaves this struct.
@@ -181,8 +184,10 @@ pub struct DimSlamCore {
     focal_variance: Option<f64>,
     /// A mono tracker's translation has no scale.
     mono: bool,
-    /// Every pose published since the last take, oldest first.
-    published: Vec<OdometryEstimate>,
+    /// Every pose published since the last take, oldest first, back no further than the wait bound (a caller may
+    /// only ever read `location_at`).
+    published: VecDeque<OdometryEstimate>,
+    published_wait: WaitBound,
 }
 
 impl DimSlamCore {
@@ -288,7 +293,8 @@ impl DimSlamCore {
             sources,
             focal_variance: None,
             mono,
-            published: Vec::new(),
+            published: VecDeque::new(),
+            published_wait: WaitBound { max_s: config.max_wait_s, dropped: 0 },
         })
     }
 
@@ -447,7 +453,7 @@ impl DimSlamCore {
 
     /// Every pose the filter has published since the last take, oldest first (one step can publish several).
     pub fn take_published(&mut self) -> Vec<OdometryEstimate> {
-        std::mem::take(&mut self.published)
+        self.published.drain(..).collect()
     }
 
     pub fn report(&self) {
@@ -457,7 +463,7 @@ impl DimSlamCore {
             late_points = self.odometry.late_points(),
             map_points = self.odometry.map_points(),
             pending_scans = self.odometry.pending().0,
-            pending_imu_samples = self.odometry.pending().1,
+            pending_measurements = self.odometry.pending().1,
             "odometry counters"
         );
         for (index, source) in self.sources.iter().enumerate() {
@@ -682,7 +688,10 @@ impl DimSlamCore {
         if !self.publishable(&pose) {
             return;
         }
-        self.published.push(estimate(&pose, &self.odom_frame_id, &self.output_frame_id));
+        self.published.push_back(estimate(&pose, &self.odom_frame_id, &self.output_frame_id));
+        let seconds = |estimate: &OdometryEstimate| estimate.timestamp_ns as f64 * 1e-9;
+        let newest = self.published.back().map_or(0.0, seconds);
+        self.published_wait.trim(&mut self.published, seconds, newest, "published poses", || "take_published".into());
     }
 
     /// Each scan deskewed since the last call (with `deskew.enabled`), oldest first.

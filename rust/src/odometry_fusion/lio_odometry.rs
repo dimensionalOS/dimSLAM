@@ -6,12 +6,12 @@
 //
 // With a lidar, scans drive it as they drive Point-LIO: each scan (merged with any other
 // lidar's scan that overlaps it) is thinned and cut into groups of points taken at the same
-// instant; before each group the filter predicts up to every sample of the first IMU in
-// between and takes that sample as a measurement, then predicts to the group and updates with
-// its points; the scan's points then grow the map and the pose at the scan's end is published.
-// Without a lidar the first IMU's samples drive it, and without either, the measurements do.
-// Every other sensor (further IMUs, cameras, wheels, poses) is a measurement taken in time
-// order between the first IMU's samples.
+// instant; before each group the filter takes every measurement in between in time order (each
+// IMU's samples, cameras, wheels, poses: every IMU alike, as Point-LIO takes its one), then
+// predicts to the group and updates with its points; the scan's points then grow the map and the
+// pose at the scan's end is published. Without a lidar the IMUs move it, and without either, the
+// other measurements do. A sensor silent for the wait bound is gone: nothing waits for it, and the
+// filter goes on with what is left; with nothing left it stops.
 
 use std::collections::VecDeque;
 
@@ -22,11 +22,10 @@ use super::lio_filter::{
     initial_covariance, process_noise, BiasAt, ImuMeasurement, ImuMount, Innovation,
     LidarMeasurement, LioFilter, LioState, PointGroup, StateMatrix, CHI_SQUARED_MEDIAN,
 };
-use super::scan_sync::LevelConfig;
 use super::{DeskewConfig, DeskewFrame, InitialStds, LidarConfig, MapConfig};
 use super::point_map::{to_world, PointMap};
 use super::scan_points::{surface_points, voxel_centroids, SurfacePoint};
-use super::scan_sync::{ros_seconds, Level, ScanSync};
+use super::scan_sync::{latest_ms, ros_seconds, Level, LevelConfig, Leveller, ScanSync, SyncedScan};
 use crate::log::WaitBound;
 use crate::types::LidarScan;
 
@@ -36,7 +35,7 @@ pub struct LioConfig {
     pub map: MapConfig,
     /// The covariance the filter starts from.
     pub initial: InitialStds,
-    /// How the first IMU levels the filter.
+    /// How the IMUs level the filter.
     pub level: LevelConfig,
     /// Random-walk variances of velocity, angular velocity, specific force and the biases.
     pub process: [f64; 5],
@@ -132,12 +131,14 @@ pub struct DeskewedScan {
 #[derive(Clone, Debug, Default)]
 pub struct StateHistory {
     states: VecDeque<LioPose>,
+    /// s: how far past the newest state a pose is carried; further, the filter has stopped and there is none.
+    pub carry_s: f64,
 }
 
 impl StateHistory {
     /// The body's pose at `t` (s), a linear reading of the filter's recent states (cheap enough for any rate):
     /// between two kept states, interpolated; past the newest, carried on by its velocity and angular velocity.
-    /// None before the filter has a state, or before the kept history.
+    /// None before the filter has a state, before the kept history, or over `carry_s` past the newest.
     pub fn location_at(&self, t: f64) -> Option<LioPose> {
         if !t.is_finite() {
             return None;
@@ -147,6 +148,9 @@ impl StateHistory {
             return self.interpolated(t);
         }
         let dt = t - newest.stamp;
+        if dt > self.carry_s {
+            return None;
+        }
         let rotation = UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
             newest.quaternion[3],
             newest.quaternion[0],
@@ -224,6 +228,38 @@ struct Imu {
     previous: Option<(f64, Vector3<f64>)>,
 }
 
+/// When each sensor was last heard from: what tells a sensor that is gone from one merely behind.
+#[derive(Clone, Debug)]
+struct Heard {
+    /// Per sensor (the IMUs, then the lidars), its newest stamp (s), NaN before its first.
+    newest: Vec<f64>,
+    /// s: the first and newest stamp any sensor or measurement delivered.
+    first: f64,
+    latest: f64,
+}
+
+impl Heard {
+    fn new(sensors: usize) -> Self {
+        Self { newest: vec![f64::NAN; sensors], first: f64::NAN, latest: f64::NAN }
+    }
+
+    fn from(&mut self, sensor: Option<usize>, stamp: f64) {
+        if let Some(newest) = sensor.and_then(|s| self.newest.get_mut(s)) {
+            *newest = newest.max(stamp);
+        }
+        self.first = self.first.min(stamp);
+        self.latest = self.latest.max(stamp);
+    }
+
+    /// How far `sensor` has reached (s) while it is alive: heard within `max_s` of the latest
+    /// stamp. One never heard from is waited for (has reached nothing) until `max_s` past the first.
+    fn reach(&self, sensor: usize, max_s: f64) -> Option<f64> {
+        let newest = *self.newest.get(sensor)?;
+        let alive = if newest.is_nan() { self.first } else { newest } >= self.latest - max_s;
+        alive.then_some(if newest.is_nan() { f64::NEG_INFINITY } else { newest })
+    }
+}
+
 pub struct LioOdometry {
     config: LioConfig,
     pub sync: ScanSync,
@@ -237,13 +273,12 @@ pub struct LioOdometry {
     lidar_configs: Vec<LidarConfig>,
     map_seed: Vec<SurfacePoint>,
     map_ready: bool,
-    first_scan: bool,
+    leveller: Leveller,
+    heard: Heard,
+    started: bool,
     /// When the state, and the covariance, were last moved forward.
     state_at: f64,
     covariance_at: f64,
-    /// The first IMU's sample the filter is between, and its stamp.
-    rate: (Vector3<f64>, Vector3<f64>),
-    rate_at: f64,
     /// The filter's state at each instant it was moved to by a scan, oldest first, `history_s` long.
     history: StateHistory,
     /// Per point slot, across scans.
@@ -357,13 +392,11 @@ impl LioOdometry {
                 }
             })
             .collect();
-        let mut sync = ScanSync::with_level(!imus.is_empty(), config.level);
-        sync.wait = config.wait;
-        for (lidar, lidar_config) in lidars.iter().enumerate() {
-            sync.set_max_wait_periods(lidar, lidar_config.max_wait_periods);
-        }
         Self {
-            sync,
+            sync: ScanSync::new(lidars.iter().map(|l| l.max_wait_periods), config.wait),
+            leveller: Leveller::new(config.level),
+            heard: Heard::new(imus.len() + lidars.len()),
+            history: StateHistory { carry_s: config.wait.max_s, ..StateHistory::default() },
             config,
             map,
             filter,
@@ -373,12 +406,9 @@ impl LioOdometry {
             lidar_configs: lidars,
             map_seed: Vec::new(),
             map_ready: false,
-            first_scan: true,
+            started: false,
             state_at: 0.0,
             covariance_at: 0.0,
-            rate: (Vector3::zeros(), Vector3::zeros()),
-            rate_at: 0.0,
-            history: StateHistory::default(),
             world: Vec::new(),
             neighbors: Vec::new(),
             used: Vec::new(),
@@ -429,18 +459,22 @@ impl LioOdometry {
     }
 
     /// `stamp` in seconds, `gyro` rad/s, `accel` in the accelerometer's unit; dropped until
-    /// the IMU's mount is set.
+    /// the IMU's mount is set, and when older than its newest or not finite.
     pub fn push_imu(&mut self, imu: usize, stamp: f64, gyro: Vector3<f64>, accel: Vector3<f64>) {
-        if !self.imu_mounted(imu) {
+        let stamp = ros_seconds(stamp);
+        let Some(&Imu { mount: Some((rotation, _)), .. }) = self.imus.get(imu) else {
+            return;
+        };
+        let finite = stamp.is_finite() && gyro.iter().chain(accel.iter()).all(|v| v.is_finite());
+        if !finite || self.heard.newest.get(imu).is_some_and(|newest| stamp < *newest) {
             return;
         }
-        if !self.calibrate(imu, stamp) && imu != 0 {
-            // a further IMU waits for its rate before its densities can weigh it
-            return;
+        self.heard.from(Some(imu), stamp);
+        if !self.started {
+            self.leveller.push(stamp, rotation * gyro, rotation * accel);
         }
-        if imu == 0 {
-            self.sync.push_imu(stamp, gyro, accel);
-        } else {
+        // an IMU waits for its rate before its densities can weigh it
+        if self.calibrate(imu, stamp) {
             self.push_measured(stamp, usize::MAX, Motion::Imu(imu, gyro, accel));
         }
     }
@@ -549,8 +583,18 @@ impl LioOdometry {
         &self.filter.x
     }
 
-    /// Sensors interleave out of order; each one's own order is kept.
+    /// Sensors interleave out of order; each one's own order is kept. Not finite: dropped.
     fn push_measured(&mut self, stamp: f64, source: usize, motion: Motion) {
+        let values = match &motion {
+            Motion::Rate(a, b) | Motion::Velocity(a, b) | Motion::Imu(_, a, b) => [a.as_slice(), b.as_slice()].concat(),
+            Motion::Pose(position, rotation, variances) => [position.as_slice(), rotation.as_slice(), variances].concat(),
+        };
+        if !stamp.is_finite() || !values.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if source != usize::MAX {
+            self.heard.from(None, stamp);
+        }
         let at = self.measured.partition_point(|m| m.stamp <= stamp);
         self.measured.insert(
             at,
@@ -562,7 +606,7 @@ impl LioOdometry {
         );
         self.measured_pushed = true;
         let (newest, state_at) = (self.measured.back().map_or(stamp, |m| m.stamp), self.state_at);
-        let waiting_for = || format!("the filter to pass them: it waits on the first IMU and the lidars, and is at {state_at:.1} s");
+        let waiting_for = || format!("the filter to pass them: it waits on the live IMUs and lidars, and is at {state_at:.1} s");
         self.sync.wait.trim(&mut self.measured, |m| m.stamp, newest, "measurements", waiting_for);
     }
 
@@ -665,7 +709,7 @@ impl LioOdometry {
     /// sensor's noise is left between the two.
     fn take_rates(&mut self, until: f64) {
         // Only a filter given measurements keeps the history; it is trimmed as they are taken.
-        if !self.first_scan && self.measured_pushed {
+        if self.measured_pushed {
             let body = self.body_velocity();
             self.motion_history
                 .push_back((self.state_at, self.filter.x.angular_velocity, body));
@@ -673,9 +717,6 @@ impl LioOdometry {
             while self.motion_history.len() > 1 && self.motion_history.pop_front_if(|(t, _, _)| *t < oldest).is_some() {}
         }
         while let Some(Measured { stamp: measured_at, source, motion }) = self.measured.pop_front_if(|m| m.stamp < until) {
-            if self.first_scan {
-                continue;
-            }
             let late = measured_at < self.state_at;
             let late_from = late.then(|| self.motion_at(measured_at)).flatten();
             while self
@@ -775,8 +816,12 @@ impl LioOdometry {
                 );
                 imu.previous = Some((measured_at, gyro));
                 let bias = imu.bias;
-                self.filter
-                    .update_mounted_imu(&gyro, &accel, &measurement, &mount, bias);
+                let update = |filter: &mut LioFilter| filter.update_mounted_imu(&gyro, &accel, &measurement, &mount, bias);
+                // biases in the 30 states are observed alone, then carried; extra ones jointly
+                match bias {
+                    BiasAt::Core => self.carrying(update),
+                    BiasAt::Extra(_) => update(&mut self.filter),
+                }
             }
         }
     }
@@ -790,9 +835,9 @@ impl LioOdometry {
         self.late_points
     }
 
-    /// Scans and IMU samples waiting for the filter to take them.
+    /// Scans, and measurements (IMU samples among them), waiting for the filter to take them.
     pub fn pending(&self) -> (usize, usize) {
-        (self.sync.pending_scans(), self.sync.imus.len())
+        (self.sync.pending_scans(), self.measured.len())
     }
 
     /// Points the map holds; at rest it stops growing.
@@ -806,16 +851,17 @@ impl LioOdometry {
             return;
         }
         self.scans_pushed += 1;
+        let begin = ros_seconds(scan.timestamp_ns as u64 as f64 / 1e9);
         let Some(config) = self.lidar_configs.get(lidar) else {
             return;
         };
         let mut points = surface_points(scan, config.min_range, config.keep_every, config.duplicate_tolerance);
+        self.heard.from(Some(self.imus.len() + lidar), begin + latest_ms(&points) as f64 / 1000.0);
         // the filter never matches the robot's own body (legs move with it, not the world)
         if let Some(mask) = &self.body_mask {
             let Some(Some((mount_rotation, mount_translation))) = self.lidars.get(lidar).copied() else {
                 return;
             };
-            let stamp = ros_seconds(scan.timestamp_ns as u64 as f64 / 1e9);
             let in_body: Vec<[f64; 3]> = points
                 .iter()
                 .map(|p| {
@@ -824,7 +870,7 @@ impl LioOdometry {
                     [body.x, body.y, body.z]
                 })
                 .collect();
-            let Ok(on_body) = mask.on_body(stamp, &in_body) else {
+            let Ok(on_body) = mask.on_body(begin, &in_body) else {
                 self.body_mask_stats.filter_scans_unposed += 1;
                 return;
             };
@@ -835,7 +881,6 @@ impl LioOdometry {
         }
         if self.config.deskew.enabled && self.map_ready {
             let all = surface_points(scan, config.min_range, 1, config.duplicate_tolerance);
-            let begin = ros_seconds(scan.timestamp_ns as u64 as f64 / 1e9);
             let end = begin + all.iter().map(|p| p.time_ms).fold(0.0f32, f32::max) as f64 / 1000.0;
             self.longest_scan = self.longest_scan.max(end - begin);
             self.deskew_pending.push_back(PendingDeskew {
@@ -853,13 +898,45 @@ impl LioOdometry {
     /// Runs the filter on as far as its inputs reach: `None` when they reach no further, else
     /// whether it published a pose.
     pub fn step(&mut self) -> Option<Option<LioPose>> {
-        if !self.lidars.is_empty() {
-            return self.step_scan();
+        let max_s = self.config.wait.max_s;
+        // as far as every live IMU has reached; with none, scans are ready as they land
+        let imus_reach = (0..self.imus.len())
+            .filter_map(|imu| self.heard.reach(imu, max_s))
+            .reduce(f64::min);
+        let levelling = imus_reach.is_some() && !self.leveller.levelled && !self.started;
+        let imus = self.imus.len();
+        for sensor in (0..self.heard.newest.len()).filter(|s| self.heard.reach(*s, max_s).is_none()) {
+            let (kind, index) = if sensor < imus { ("imu", sensor) } else { ("lidar", sensor - imus) };
+            crate::warn_throttled!(key = (sensor,); kind, index, max_wait_s = max_s, "sensor silent over max_wait_s: going on without it");
         }
-        if !self.imus.is_empty() {
-            return self.step_imu();
+        if let Some(scan) = self.sync.next_scan(imus_reach.unwrap_or(f64::INFINITY)) {
+            if !levelling {
+                return self.step_scan(scan);
+            }
+            // a scan before levelling only hands the IMUs' samples up to its end to their mean; the one that
+            // levels seeds the map
+            let Some(level) = self.leveller.level(scan.end) else {
+                return Some(None);
+            };
+            self.level_body(level);
+            return self.step_scan(scan);
         }
-        self.step_measured()
+        let lidar_live = (0..self.lidars.len()).any(|lidar| self.heard.reach(self.imus.len() + lidar, max_s).is_some());
+        if lidar_live {
+            return None;
+        }
+        if let Some(reach) = imus_reach.filter(|_| levelling) {
+            let level = self.leveller.level(reach)?;
+            self.level_body(level);
+        }
+        // no live lidar: the IMUs move the filter, and without them the other measurements
+        let now = imus_reach.or(self.measured.back().map(|m| m.stamp)).filter(|t| t.is_finite())?;
+        if self.started && now <= self.state_at {
+            return None;
+        }
+        self.catch_up(now);
+        self.record_history(now);
+        Some(Some(self.pose(ros_seconds(now))))
     }
 
     fn pose(&self, stamp: f64) -> LioPose {
@@ -873,60 +950,20 @@ impl LioOdometry {
         }
     }
 
-    /// The level the first IMU found, turned from its axes to the body's.
+    /// The level the IMUs found, unless the filter has already started without it.
     fn level_body(&mut self, level: Level) {
-        let mut x = LioState {
-            rotation: level.rotation,
-            gravity: level.gravity,
-            specific_force: level.specific_force,
-            ..LioState::default()
-        };
-        let Some((rotation, _)) = self.imus.first().and_then(|imu| imu.mount) else {
-            return;
-        };
-        if rotation != Matrix3::identity() {
-            x.rotation = level.rotation * rotation.transpose();
-            x.specific_force = rotation * level.specific_force;
+        if !self.started {
+            self.filter.x = LioState {
+                rotation: level.rotation,
+                gravity: level.gravity,
+                specific_force: level.specific_force,
+                ..LioState::default()
+            };
         }
-        self.filter.x = x;
     }
 
-    /// No lidar: the first IMU's samples move the filter.
-    fn step_imu(&mut self) -> Option<Option<LioPose>> {
-        if let Some(level) = self.sync.level_without_scans() {
-            self.level_body(level);
-        }
-        if self.sync.imus.is_empty() {
-            return None;
-        }
-        let now = self.sync.newest_imu();
-        if !self.first_scan && now <= self.state_at {
-            return None;
-        }
-        self.catch_up_imu(now);
-        self.record_history(now);
-        Some(Some(self.pose(ros_seconds(now))))
-    }
-
-    /// Neither lidar nor IMU: each measurement moves the filter to its own stamp.
-    fn step_measured(&mut self) -> Option<Option<LioPose>> {
-        let newest = self.measured.back()?.stamp;
-        if self.first_scan {
-            self.first_scan = false;
-            self.state_at = newest.min(self.measured.front().map_or(newest, |m| m.stamp));
-            self.covariance_at = self.state_at;
-        }
-        self.take_rates(f64::INFINITY);
-        self.record_history(self.state_at);
-        Some(Some(self.pose(ros_seconds(newest.max(self.state_at)))))
-    }
-
-    /// Runs the next scan whose IMU samples have all arrived.
-    fn step_scan(&mut self) -> Option<Option<LioPose>> {
-        let scan = self.sync.next_scan()?;
-        if let Some(level) = scan.level {
-            self.level_body(level);
-        }
+    /// Runs a scan the live IMUs have reached.
+    fn step_scan(&mut self, scan: SyncedScan) -> Option<Option<LioPose>> {
         if scan.parts.iter().all(|(_, points)| points.is_empty()) {
             return Some(None);
         }
@@ -953,7 +990,6 @@ impl LioOdometry {
             self.map.insert(&self.map_seed);
             self.map_seed = Vec::new();
             self.map_ready = true;
-            self.sync.set_map_ready();
             self.filter.anchor_pose();
             return Some(None);
         }
@@ -978,14 +1014,14 @@ impl LioOdometry {
                 break;
             };
             let now = last.time_ms as f64 / 1000.0 + scan.begin;
-            if !self.first_scan && now < self.state_at {
+            if self.started && now < self.state_at {
                 // Another lidar's points the filter has already passed.
                 self.late_points += run as u64;
                 late.push(start..start + run);
                 start += run;
                 continue;
             }
-            self.catch_up_imu(now);
+            self.catch_up(now);
             let (Some(Some((mount_rotation, mount_translation))), Some(config)) =
                 (self.lidars.get(lidar).copied(), self.lidar_configs.get(lidar))
             else {
@@ -1235,66 +1271,24 @@ impl LioOdometry {
         runs
     }
 
-    /// Takes every IMU sample before `now` (predicting up to it, then measuring with it) and
-    /// predicts the state on to `now`.
-    fn catch_up_imu(&mut self, now: f64) {
-        let sync = &mut self.sync;
-        if self.first_scan {
-            while sync.inertial && now > sync.imu_after.stamp && sync.next_imu() {}
-            self.rate = (sync.imu_before.gyro, sync.imu_before.accel_g);
-            self.rate_at = sync.imu_before.stamp;
-            self.first_scan = false;
-            self.covariance_at = now;
-            self.state_at = now;
-        }
-        if !self.sync.imus.is_empty() {
-            while now > self.sync.imu_after.stamp {
-                let sample = self.sync.imu_after;
-                self.take_rates(sample.stamp);
-                let previous = (self.rate_at, self.rate.0);
-                self.rate = (sample.gyro, sample.accel_g);
-                self.rate_at = sample.stamp;
-                if self.predict_to(sample.stamp) {
-                    self.update_first_imu(previous);
-                }
-                if !self.sync.next_imu() {
-                    break;
-                }
-            }
+    /// Takes every measurement before `now` (predicting up to each, then measuring with it) and
+    /// predicts the state on to `now`. The first call starts the filter at `now`.
+    fn catch_up(&mut self, now: f64) {
+        if !self.started {
+            self.started = true;
+            (self.state_at, self.covariance_at) = (now, now);
+            // what came before the start says nothing about it
+            while self.measured.pop_front_if(|m| m.stamp < now).is_some() {}
         }
         self.take_rates(now);
         self.filter
             .predict(now - self.state_at, &self.noise, true, false);
         self.state_at = now;
-        if !self.sync.inertial {
+        let max_s = self.config.wait.max_s;
+        if !(0..self.imus.len()).any(|imu| self.heard.reach(imu, max_s).is_some()) {
             // With no IMU to pace it, the covariance grows at every step.
             self.predict_to(now);
         }
-    }
-
-    /// The first IMU's sample in `self.rate`, after the one at `previous` (stamp, gyro).
-    fn update_first_imu(&mut self, previous: (f64, Vector3<f64>)) {
-        let Some(imu) = self.imus.first() else {
-            return;
-        };
-        let Some((rotation, lever)) = imu.mount else {
-            return;
-        };
-        let measurement = imu.measurement;
-        let (gyro, accel) = self.rate;
-        if rotation == Matrix3::identity() && lever == Vector3::zeros() {
-            return self.carrying(|filter| filter.update_imu(&gyro, &accel, &measurement));
-        }
-        let mount = angular_motion(
-            rotation,
-            lever,
-            Some(previous),
-            (self.rate_at, gyro),
-            measurement.gyro_variance,
-        );
-        self.carrying(|filter| {
-            filter.update_mounted_imu(&gyro, &accel, &measurement, &mount, BiasAt::Core)
-        });
     }
 }
 
@@ -1326,36 +1320,55 @@ fn angular_motion(
     }
 }
 
-/// The running median of non-negative values, in two heaps: O(log n) per value.
+/// The running median by the P² algorithm (Jain & Chlamtac, 1985): five markers, so constant memory however long
+/// it runs; exact (the lower middle) over the first five values.
 #[derive(Debug, Default)]
 struct RunningMedian {
-    /// The lower half (a max-heap) and the upper half (a min-heap), as the values' bits,
-    /// which order as the values do when they are non-negative.
-    lower: std::collections::BinaryHeap<u64>,
-    upper: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
+    /// Marker heights, ascending, and their positions (1-based counts) once there are five.
+    heights: Vec<f64>,
+    positions: [f64; 5],
 }
 
 impl RunningMedian {
     fn insert(&mut self, value: f64) {
-        let bits = value.max(0.0).to_bits();
-        if self.lower.peek().is_some_and(|top| bits > *top) {
-            self.upper.push(std::cmp::Reverse(bits));
-        } else {
-            self.lower.push(bits);
-        }
-        if self.lower.len() > self.upper.len() + 1 {
-            if let Some(moved) = self.lower.pop() {
-                self.upper.push(std::cmp::Reverse(moved));
-            }
-        } else if self.upper.len() > self.lower.len() {
-            if let Some(std::cmp::Reverse(moved)) = self.upper.pop() {
-                self.lower.push(moved);
+        let (q, n) = (&mut self.heights, &mut self.positions);
+        let [Some(&low), Some(&high)] = [q.first(), q.get(4)] else {
+            q.insert(q.partition_point(|h| *h < value), value);
+            *n = [1.0, 2.0, 3.0, 4.0, 5.0];
+            return;
+        };
+        // the cell the value lands in, stretching an end marker to it
+        let cell = match q.iter().rposition(|h| *h <= value) {
+            None => 0,
+            Some(4) => 3,
+            Some(i) => i,
+        };
+        q[0] = low.min(value);
+        q[4] = high.max(value);
+        n.iter_mut().skip(cell + 1).for_each(|position| *position += 1.0);
+        let count = n[4];
+        for i in 1..4 {
+            let desired = 1.0 + (count - 1.0) * i as f64 / 4.0;
+            let off = desired - n[i];
+            if (off >= 1.0 && n[i + 1] - n[i] > 1.0) || (off <= -1.0 && n[i - 1] - n[i] < -1.0) {
+                let s = off.signum();
+                let parabolic = q[i]
+                    + s / (n[i + 1] - n[i - 1])
+                        * ((n[i] - n[i - 1] + s) * (q[i + 1] - q[i]) / (n[i + 1] - n[i])
+                            + (n[i + 1] - n[i] - s) * (q[i] - q[i - 1]) / (n[i] - n[i - 1]));
+                let j = if s > 0.0 { i + 1 } else { i - 1 };
+                q[i] = if q[i - 1] < parabolic && parabolic < q[i + 1] {
+                    parabolic
+                } else {
+                    q[i] + s * (q[j] - q[i]) / (n[j] - n[i])
+                };
+                n[i] += s;
             }
         }
     }
 
     fn median(&self) -> Option<f64> {
-        self.lower.peek().map(|bits| f64::from_bits(*bits))
+        self.heights.get(self.heights.len().saturating_sub(1) / 2).copied()
     }
 }
 
@@ -1802,15 +1815,15 @@ def Xform "robot" {
         }
     }
 
-    /// A still body in that room for `seconds`: lidar 0 sweeping at 10 Hz, lidar 1 never mounted (as the M20's rear
-    /// lidar with its laser off), IMU k at 200 Hz until `imus_until[k]` s. The filter, the scans it took, and the
-    /// most scans, samples and measurements ever waiting.
-    fn still_room(imus_until: &[f64], seconds: f64) -> (LioOdometry, usize, usize) {
+    /// A still body in that room for `seconds` from 1 s: lidar 0 sweeping at 10 Hz until `lidar_until` s, lidar 1
+    /// never mounted (as the M20's rear lidar with its laser off), IMU k at 200 Hz until `imus_until[k]` s. The
+    /// filter, and the most scans and measurements ever waiting.
+    fn still_room(imus_until: &[f64], lidar_until: f64, seconds: f64) -> (LioOdometry, usize) {
         let imus = imus_until.iter().map(|_| ImuSetup::new(point_lio_imu(), [0.0001, 0.0001])).collect();
         let mut lio = LioOdometry::new(LioConfig::default(), imus, vec![LidarConfig::default(); 2]);
         (0..imus_until.len()).for_each(|imu| lio.set_imu_mount(imu, Matrix3::identity(), Vector3::zeros()));
         lio.set_lidar_mount(0, Matrix3::identity(), Vector3::zeros());
-        let (mut imu_t, mut taken, mut most_waiting) = (0.9, 0, 0);
+        let (mut imu_t, mut most_waiting) = (0.9, 0);
         for k in 0..(seconds * 10.0) as usize {
             let begin = 1.0 + k as f64 * 0.1;
             while imu_t <= begin + 0.15 {
@@ -1819,28 +1832,33 @@ def Xform "robot" {
                 }
                 imu_t += 0.005;
             }
-            lio.push_scan(0, &room_scan(0.5, begin));
-            while lio.step().is_some() {
-                taken += 1;
+            if begin < lidar_until {
+                lio.push_scan(0, &room_scan(0.5, begin));
             }
-            most_waiting = most_waiting.max(lio.pending().0 + lio.pending().1 + lio.measured.len());
+            while lio.step().is_some() {}
+            most_waiting = most_waiting.max(lio.pending().0 + lio.pending().1);
         }
-        (lio, taken, most_waiting)
+        (lio, most_waiting)
     }
 
     #[test]
-    fn what_never_comes_leaves_only_the_wait_bound_queued() {
-        // The M20 on 2026-12-08: its IMU never mounted, so every front scan waited for it until memory ran out.
-        let (lio, taken, most_waiting) = still_room(&[0.0], 10.0);
-        assert!(taken == 0 && most_waiting <= 11 && lio.sync.wait.dropped > 80, "{taken} {most_waiting}");
-        // The driving IMU dies at 3 s and a second goes on: the filter stops, a second of each kept.
-        let (lio, _, most_waiting) = still_room(&[3.0, f64::INFINITY], 10.0);
-        assert!(lio.history().newest().is_some_and(|t| t < 3.0) && most_waiting <= 11 + 201, "{most_waiting}");
-        // A second IMU dying never holds the filter back; with no IMU every scan is taken as it lands.
-        for imus in [&[f64::INFINITY, 3.0][..], &[]] {
-            let (lio, taken, _) = still_room(imus, 10.0);
-            assert_eq!((taken, lio.sync.wait.dropped), (100, 0), "{imus:?}");
+    fn a_dead_sensor_costs_quality_never_the_odometry_and_nothing_waits_on_it_for_long() {
+        let newest = |lio: &LioOdometry| lio.history().newest().unwrap_or(0.0);
+        // The M20 on 2026-12-08: its only IMU never mounted, and every front scan waited for it until memory ran
+        // out. Now the lidar goes on alone; and so it does when either IMU dies, or there is none.
+        for imus in [&[0.0][..], &[3.0, f64::INFINITY], &[f64::INFINITY, 3.0], &[]] {
+            let (lio, most_waiting) = still_room(imus, f64::INFINITY, 10.0);
+            assert!(newest(&lio) > 10.5 && most_waiting <= 11 + 2 * 201, "{imus:?}: {} {most_waiting}", newest(&lio));
+            assert!(lio.state().position.norm() < 0.05, "{imus:?}: {}", lio.state().position);
         }
+        // The lidar dies at 5 s: the IMUs go on alone.
+        let (lio, _) = still_room(&[f64::INFINITY, f64::INFINITY], 5.0, 10.0);
+        assert!(newest(&lio) > 10.5, "{}", newest(&lio));
+        // Everything dies at 5 s: the odometry stops, and no pose is made up past the wait bound.
+        let (lio, most_waiting) = still_room(&[5.0], 5.0, 10.0);
+        let stopped = newest(&lio);
+        assert!(stopped < 5.2 && most_waiting <= 11 + 201, "{stopped} {most_waiting}");
+        assert!(lio.location_at(stopped + 0.5).is_some() && lio.location_at(stopped + 1.5).is_none());
     }
 
     #[test]
