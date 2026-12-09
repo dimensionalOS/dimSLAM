@@ -27,6 +27,7 @@ use super::{DeskewConfig, DeskewFrame, InitialStds, LidarConfig, MapConfig};
 use super::point_map::{to_world, PointMap};
 use super::scan_points::{surface_points, voxel_centroids, SurfacePoint};
 use super::scan_sync::{ros_seconds, Level, ScanSync};
+use crate::log::WaitBound;
 use crate::types::LidarScan;
 
 /// The filter's own settings; each lidar's and IMU's come with them. Point-LIO's defaults.
@@ -47,6 +48,8 @@ pub struct LioConfig {
     pub deskew: DeskewConfig,
     /// s of the filter's past states kept for `location_at` to interpolate between.
     pub history_s: f64,
+    /// Scans, IMU samples and measurements waiting, see `WaitBound`.
+    pub wait: WaitBound,
 }
 
 impl Default for LioConfig {
@@ -61,6 +64,7 @@ impl Default for LioConfig {
             deskew: DeskewConfig::default(),
             // a second: a sweep's worth of lag many times over
             history_s: 1.0,
+            wait: WaitBound::default(),
         }
     }
 }
@@ -164,7 +168,7 @@ impl StateHistory {
         let after = self.states.partition_point(|pose| pose.stamp < t);
         let next = self.states.get(after)?;
         let Some(previous) = after.checked_sub(1).and_then(|i| self.states.get(i)) else {
-            return (next.stamp == t).then(|| next.clone());
+            return (next.stamp == t).then_some(*next);
         };
         let span = next.stamp - previous.stamp;
         let along = if span > 0.0 { (t - previous.stamp) / span } else { 1.0 };
@@ -183,9 +187,7 @@ impl StateHistory {
     pub fn record(&mut self, pose: LioPose, keep_s: f64) {
         let now = pose.stamp;
         self.states.push_back(pose);
-        while self.states.front().is_some_and(|kept| kept.stamp < now - keep_s) {
-            self.states.pop_front();
-        }
+        while self.states.pop_front_if(|kept| kept.stamp < now - keep_s).is_some() {}
     }
 
     /// The newest state's instant (s), None before any.
@@ -355,8 +357,13 @@ impl LioOdometry {
                 }
             })
             .collect();
+        let mut sync = ScanSync::with_level(!imus.is_empty(), config.level);
+        sync.wait = config.wait;
+        for (lidar, lidar_config) in lidars.iter().enumerate() {
+            sync.set_max_wait_periods(lidar, lidar_config.max_wait_periods);
+        }
         Self {
-            sync: ScanSync::with_level(!imus.is_empty(), config.level),
+            sync,
             config,
             map,
             filter,
@@ -392,14 +399,6 @@ impl LioOdometry {
             body_mask_mode: BodyMaskMode::Filter,
             body_mask_stats: BodyMaskStats::default(),
         }
-        .with_lidar_waits()
-    }
-
-    fn with_lidar_waits(mut self) -> Self {
-        for (lidar, config) in self.lidar_configs.iter().enumerate() {
-            self.sync.set_max_wait_periods(lidar, config.max_wait_periods);
-        }
-        self
     }
 
     pub fn imu_mounted(&self, imu: usize) -> bool {
@@ -550,10 +549,6 @@ impl LioOdometry {
         &self.filter.x
     }
 
-    pub fn started(&self) -> bool {
-        !self.first_scan
-    }
-
     /// Sensors interleave out of order; each one's own order is kept.
     fn push_measured(&mut self, stamp: f64, source: usize, motion: Motion) {
         let at = self.measured.partition_point(|m| m.stamp <= stamp);
@@ -566,6 +561,9 @@ impl LioOdometry {
             },
         );
         self.measured_pushed = true;
+        let (newest, state_at) = (self.measured.back().map_or(stamp, |m| m.stamp), self.state_at);
+        let waiting_for = || format!("the filter to pass them: it waits on the first IMU and the lidars, and is at {state_at:.1} s");
+        self.sync.wait.trim(&mut self.measured, |m| m.stamp, newest, "measurements", waiting_for);
     }
 
     /// The state's angular velocity and body velocity at `stamp`, from the history (its oldest
@@ -596,10 +594,6 @@ impl LioOdometry {
     /// innovations against the spread those variances predict, over what that median is when
     /// they are right (a median, so outliers don't set it), and never below one.
     pub fn noise_scale(&self, source: usize) -> f64 {
-        self.scale(source)
-    }
-
-    fn scale(&self, source: usize) -> f64 {
         self.residuals
             .get(source)
             .and_then(RunningMedian::median)
@@ -652,8 +646,8 @@ impl LioOdometry {
         self.history.record(pose, self.config.history_s);
     }
 
-    /// Moves the state, and the covariance, forward to `stamp`.
-    fn predict_to(&mut self, stamp: f64) {
+    /// Moves the state, and the covariance, forward to `stamp`; true when the covariance moved.
+    fn predict_to(&mut self, stamp: f64) -> bool {
         self.filter
             .predict(stamp - self.state_at, &self.noise, true, false);
         self.state_at = stamp;
@@ -662,6 +656,7 @@ impl LioOdometry {
             self.covariance_at = stamp;
             self.filter.predict(since, &self.noise, false, true);
         }
+        since > 0.0
     }
 
     /// Takes the measurements stamped before `until`, each at its own instant. One that arrives
@@ -674,15 +669,10 @@ impl LioOdometry {
             let body = self.body_velocity();
             self.motion_history
                 .push_back((self.state_at, self.filter.x.angular_velocity, body));
+            let oldest = self.state_at - self.sync.wait.max_s;
+            while self.motion_history.len() > 1 && self.motion_history.pop_front_if(|(t, _, _)| *t < oldest).is_some() {}
         }
-        while self.measured.front().is_some_and(|m| m.stamp < until) {
-            let Some(Measured {
-                stamp: measured_at,
-                source,
-                motion,
-            }) = self.measured.pop_front() else {
-                break;
-            };
+        while let Some(Measured { stamp: measured_at, source, motion }) = self.measured.pop_front_if(|m| m.stamp < until) {
             if self.first_scan {
                 continue;
             }
@@ -743,7 +733,7 @@ impl LioOdometry {
                 if let Some((then, _)) = late_from {
                     rate += self.filter.x.angular_velocity - then;
                 }
-                let scale = self.scale(source);
+                let scale = self.noise_scale(source);
                 let innovation = self
                     .filter
                     .update_angular_velocity(&rate, &variances, scale);
@@ -753,7 +743,7 @@ impl LioOdometry {
                 if let Some((_, then)) = late_from {
                     velocity += self.body_velocity() - then;
                 }
-                let scale = self.scale(source);
+                let scale = self.noise_scale(source);
                 let innovation = self
                     .filter
                     .update_body_velocity(&velocity, &variances, scale);
@@ -762,7 +752,7 @@ impl LioOdometry {
             Motion::Pose(mut position, rotation, variances) => {
                 // Carried over the time the state has moved on since it was measured.
                 position += self.filter.x.velocity * (stamp - measured_at);
-                let scale = self.scale(source);
+                let scale = self.noise_scale(source);
                 let innovation = self
                     .filter
                     .update_pose(&position, &rotation, &variances, scale);
@@ -854,6 +844,7 @@ impl LioOdometry {
                 end,
                 points: all,
             });
+            self.sync.wait.trim(&mut self.deskew_pending, |scan| scan.begin, begin, "scans to deskew", || "the filter's first pose".into());
             self.deskew_ready();
         }
         self.sync.push_scan(lidar, scan.timestamp_ns as u64, points);
@@ -1249,13 +1240,7 @@ impl LioOdometry {
     fn catch_up_imu(&mut self, now: f64) {
         let sync = &mut self.sync;
         if self.first_scan {
-            while sync.inertial && now > sync.imu_after.stamp {
-                let Some(next) = sync.imus.pop_front() else {
-                    break;
-                };
-                sync.imu_before = sync.imu_after;
-                sync.imu_after = next;
-            }
+            while sync.inertial && now > sync.imu_after.stamp && sync.next_imu() {}
             self.rate = (sync.imu_before.gyro, sync.imu_before.accel_g);
             self.rate_at = sync.imu_before.stamp;
             self.first_scan = false;
@@ -1269,21 +1254,12 @@ impl LioOdometry {
                 let previous = (self.rate_at, self.rate.0);
                 self.rate = (sample.gyro, sample.accel_g);
                 self.rate_at = sample.stamp;
-                self.filter
-                    .predict(sample.stamp - self.state_at, &self.noise, true, false);
-                self.state_at = sample.stamp;
-                let since = sample.stamp - self.covariance_at;
-                if since > 0.0 {
-                    self.covariance_at = sample.stamp;
-                    self.filter.predict(since, &self.noise, false, true);
+                if self.predict_to(sample.stamp) {
                     self.update_first_imu(previous);
                 }
-                let sync = &mut self.sync;
-                let Some(next) = sync.imus.pop_front() else {
+                if !self.sync.next_imu() {
                     break;
-                };
-                sync.imu_before = sync.imu_after;
-                sync.imu_after = next;
+                }
             }
         }
         self.take_rates(now);
@@ -1794,9 +1770,10 @@ def Xform "robot" {
         assert!(turn_error < bias.norm(), "{turn_error}");
     }
 
-    /// One 100 ms sweep of a 10 x 10 x 4 m box room seen from `origin` (body frame = lidar frame),
-    /// points on a `spacing` grid of each wall, timed by azimuth.
-    fn room_sweep(origin: Vector3<f64>, spacing: f64) -> Vec<([f32; 3], u32)> {
+    /// One 100 ms sweep from `start_s` of a 10 x 10 x 4 m box room seen from (0.3, -0.2, 0) (body frame = lidar
+    /// frame), points on a `spacing` grid of each wall, timed by azimuth.
+    fn room_scan(spacing: f64, start_s: f64) -> LidarScan {
+        let origin = Vector3::new(0.3, -0.2, 0.0);
         let mut points = Vec::new();
         let steps = |lo: f64, hi: f64| {
             (0..=((hi - lo) / spacing).round() as i32).map(move |i| lo + spacing * i as f64)
@@ -1817,7 +1794,53 @@ def Xform "robot" {
             }
         }
         points.sort_by_key(|(_, t)| *t);
-        points
+        LidarScan {
+            timestamp_ns: (start_s * 1e9).round() as i64,
+            points: points.iter().map(|(p, _)| *p).collect(),
+            offsets_ns: points.iter().map(|(_, t)| *t).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A still body in that room for `seconds`: lidar 0 sweeping at 10 Hz, lidar 1 never mounted (as the M20's rear
+    /// lidar with its laser off), IMU k at 200 Hz until `imus_until[k]` s. The filter, the scans it took, and the
+    /// most scans, samples and measurements ever waiting.
+    fn still_room(imus_until: &[f64], seconds: f64) -> (LioOdometry, usize, usize) {
+        let imus = imus_until.iter().map(|_| ImuSetup::new(point_lio_imu(), [0.0001, 0.0001])).collect();
+        let mut lio = LioOdometry::new(LioConfig::default(), imus, vec![LidarConfig::default(); 2]);
+        (0..imus_until.len()).for_each(|imu| lio.set_imu_mount(imu, Matrix3::identity(), Vector3::zeros()));
+        lio.set_lidar_mount(0, Matrix3::identity(), Vector3::zeros());
+        let (mut imu_t, mut taken, mut most_waiting) = (0.9, 0, 0);
+        for k in 0..(seconds * 10.0) as usize {
+            let begin = 1.0 + k as f64 * 0.1;
+            while imu_t <= begin + 0.15 {
+                for (imu, _) in imus_until.iter().enumerate().filter(|(_, until)| imu_t < **until) {
+                    lio.push_imu(imu, imu_t, Vector3::zeros(), Vector3::new(0.0, 0.0, 1.0));
+                }
+                imu_t += 0.005;
+            }
+            lio.push_scan(0, &room_scan(0.5, begin));
+            while lio.step().is_some() {
+                taken += 1;
+            }
+            most_waiting = most_waiting.max(lio.pending().0 + lio.pending().1 + lio.measured.len());
+        }
+        (lio, taken, most_waiting)
+    }
+
+    #[test]
+    fn what_never_comes_leaves_only_the_wait_bound_queued() {
+        // The M20 on 2026-12-08: its IMU never mounted, so every front scan waited for it until memory ran out.
+        let (lio, taken, most_waiting) = still_room(&[0.0], 10.0);
+        assert!(taken == 0 && most_waiting <= 11 && lio.sync.wait.dropped > 80, "{taken} {most_waiting}");
+        // The driving IMU dies at 3 s and a second goes on: the filter stops, a second of each kept.
+        let (lio, _, most_waiting) = still_room(&[3.0, f64::INFINITY], 10.0);
+        assert!(lio.history().newest().is_some_and(|t| t < 3.0) && most_waiting <= 11 + 201, "{most_waiting}");
+        // A second IMU dying never holds the filter back; with no IMU every scan is taken as it lands.
+        for imus in [&[f64::INFINITY, 3.0][..], &[]] {
+            let (lio, taken, _) = still_room(imus, 10.0);
+            assert_eq!((taken, lio.sync.wait.dropped), (100, 0), "{imus:?}");
+        }
     }
 
     #[test]
@@ -1834,15 +1857,6 @@ def Xform "robot" {
         for lidar in 0..2 {
             lio.set_lidar_mount(lidar, Matrix3::identity(), Vector3::zeros());
         }
-        let origin = Vector3::new(0.3, -0.2, 0.0);
-        let sweeps = [room_sweep(origin, 0.5), room_sweep(origin, 0.2)];
-        let scan = |lidar: usize, start_s: f64| LidarScan {
-            timestamp_ns: (start_s * 1e9).round() as i64,
-            frame_id: format!("lidar{lidar}"),
-            points: sweeps[lidar].iter().map(|(p, _)| *p).collect(),
-            offsets_ns: sweeps[lidar].iter().map(|(_, t)| *t).collect(),
-            ..Default::default()
-        };
         let mut imu_t = 0.0;
         let mut sizes = Vec::new();
         for k in 0..300usize {
@@ -1851,9 +1865,9 @@ def Xform "robot" {
                 lio.push_imu(0, imu_t, Vector3::zeros(), Vector3::new(0.0, 0.0, 1.0));
                 imu_t += 0.005;
             }
-            lio.push_scan(0, &scan(0, begin));
+            lio.push_scan(0, &room_scan(0.5, begin));
             if k >= 4 {
-                lio.push_scan(1, &scan(1, begin - 0.4 + 0.005));
+                lio.push_scan(1, &room_scan(0.2, begin - 0.4 + 0.005));
             }
             while lio.step().is_some() {}
             sizes.push(lio.map_points());

@@ -48,8 +48,10 @@ pub struct DimSlamCoreConfig {
     pub speed_gate_max_angular: f64,
     /// Stamp spread one frame set may span, milliseconds; the default is cuVSLAM's 1 ms contract.
     pub max_skew_ms: f64,
-    /// Seconds; images this far behind the newest stop waiting for partners. The default is cuVSLAM's own max_frame_delta_s.
-    pub max_frame_delta_s: f64,
+    /// s: anything waiting (images for partners, scans and IMU samples for each other, measurements for the filter)
+    /// is dropped this far behind the newest of its kind, counted and warned of. The default is cuVSLAM's own max_frame_delta_s.
+    #[serde(alias = "max_frame_delta_s")]
+    pub max_wait_s: f64,
     /// Noise of the tracker's frame-to-frame motion, [x y z roll pitch yaw], fused as a
     /// `pose_delta` source: <0 the tracker's own covariance (the default: a lost or
     /// uninitialized tracker reports it enormous), >0 fixed, 0 drops a translation axis and
@@ -108,7 +110,7 @@ impl Default for DimSlamCoreConfig {
             speed_gate_max_linear: cuvslam.speed_gate_max_linear,
             speed_gate_max_angular: cuvslam.speed_gate_max_angular,
             max_skew_ms: cuvslam.max_skew_ms,
-            max_frame_delta_s: cuvslam.max_frame_delta_s,
+            max_wait_s: cuvslam.max_wait_s,
             visual_odom_pose_variances: [-1.0; 6],
             odom_frame_id: "odom".to_string(),
             output_frame_id: "base_link".to_string(),
@@ -200,7 +202,7 @@ impl DimSlamCore {
             // The filter owns the IMUs; cuVSLAM's own inertial mode would double-count them.
             enable_imu: false,
             max_skew_ms: config.max_skew_ms,
-            max_frame_delta_s: config.max_frame_delta_s,
+            max_wait_s: config.max_wait_s,
         })?;
         crate::log::set_throttle_interval(config.warn_throttle_s);
         let mut lio = LioConfig::default();
@@ -213,6 +215,7 @@ impl DimSlamCore {
         lio.outlier_gate = config.outlier_rejection_allowed_variance;
         lio.zero_twist = config.per_dimension_error_variance;
         lio.deskew = config.deskew.clone();
+        lio.wait.max_s = config.max_wait_s;
         lio.level = LevelConfig {
             gravity: config.initial_gravity_estimate,
             samples: config.imus.first().map_or(LevelConfig::default().samples, |imu| imu.init_samples),
@@ -227,18 +230,8 @@ impl DimSlamCore {
                 measurement.accel_variance = imu.accel_variance;
                 measurement.clip_fraction = imu.clip_fraction;
                 measurement.accel_scale = config.initial_gravity_estimate / 1.0;
-                measurement.clip = (imu.gyro_clip > 0.0 || imu.accel_clip_g > 0.0).then_some((
-                    if imu.gyro_clip > 0.0 {
-                        imu.gyro_clip
-                    } else {
-                        f64::INFINITY
-                    },
-                    if imu.accel_clip_g > 0.0 {
-                        imu.accel_clip_g
-                    } else {
-                        f64::INFINITY
-                    },
-                ));
+                let level = |clip: f64| if clip > 0.0 { clip } else { f64::INFINITY };
+                measurement.clip = (imu.gyro_clip > 0.0 || imu.accel_clip_g > 0.0).then_some((level(imu.gyro_clip), level(imu.accel_clip_g)));
                 let mut setup = ImuSetup::new(
                     measurement,
                     [imu.gyro_bias_random_walk, imu.accel_bias_random_walk],
@@ -449,12 +442,7 @@ impl DimSlamCore {
 
     /// The newest pose the filter has published, once (the older ones since the last take are dropped).
     pub fn maybe_publish(&mut self) -> Option<OdometryEstimate> {
-        self.published.drain(..).last()
-    }
-
-    /// As `maybe_publish`: the filter publishes as its inputs move it, not on a timer.
-    pub fn maybe_publish_at(&mut self, _now_ns: i64) -> Option<OdometryEstimate> {
-        self.maybe_publish()
+        self.published.drain(..).next_back()
     }
 
     /// Every pose the filter has published since the last take, oldest first (one step can publish several).

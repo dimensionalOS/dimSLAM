@@ -6,7 +6,7 @@
 //! message is told apart by its call site and the `key` it is given (the frames it is about,
 //! say), so another frame's warning is never swallowed by the first one's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -45,6 +45,36 @@ pub fn check_and_record(fired: &Fired, key: String, interval_ns: u64) -> bool {
         *last = now_ns;
     }
     due
+}
+
+/// The one bound on everything that waits (images for their partners, scans and IMU samples for each other,
+/// measurements for the filter): what falls more than `max_s` behind the newest of its kind is dropped and counted,
+/// so a sensor that never comes cannot grow memory.
+#[derive(Clone, Copy, Debug)]
+pub struct WaitBound {
+    pub max_s: f64,
+    pub dropped: u64,
+}
+
+/// 1 s: cuVSLAM's own max_frame_delta_s.
+impl Default for WaitBound {
+    fn default() -> Self {
+        Self { max_s: 1.0, dropped: 0 }
+    }
+}
+
+impl WaitBound {
+    /// Drops `queue`'s oldest while its `stamp` (s) is over `max_s` behind `newest`, warning what it waited for; true if any.
+    pub fn trim<T>(&mut self, queue: &mut VecDeque<T>, stamp: impl Fn(&T) -> f64, newest: f64, what: &str, waiting_for: impl FnOnce() -> String) -> bool {
+        let before = self.dropped;
+        while queue.pop_front_if(|item| stamp(item) < newest - self.max_s).is_some() {
+            self.dropped += 1;
+        }
+        if self.dropped > before {
+            crate::warn_throttled!(key = (what,); what, waiting_for = %waiting_for(), dropped = self.dropped, max_wait_s = self.max_s, "dropped: waited over max_wait_s behind the newest");
+        }
+        self.dropped > before
+    }
 }
 
 #[doc(hidden)]

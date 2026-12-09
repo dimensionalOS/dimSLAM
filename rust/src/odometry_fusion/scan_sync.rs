@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use nalgebra::{Matrix3, Vector3};
 
 use super::scan_points::SurfacePoint;
+use crate::log::WaitBound;
 
 /// How the filter is levelled from its first IMU.
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +112,8 @@ pub struct ScanSync {
     /// Samples not yet taken: the filter's update loop reads them from here once levelled.
     pub imus: VecDeque<StampedImu>,
     newest_imu: f64,
+    /// Bounds both queues and the filter's measurements.
+    pub wait: WaitBound,
     /// Until the map has its first points, scans still take the samples that reach them.
     map_ready: bool,
     /// The scan at the head of `scans`, with its end, once taken up.
@@ -182,6 +185,7 @@ impl ScanSync {
             accel_g,
         });
         self.newest_imu = stamp;
+        self.wait.trim(&mut self.imus, |s| s.stamp, stamp, "imu samples", || "a scan from a lidar".into());
     }
 
     /// `start_ns` the scan's stamp; a lidar's scans older than its newest are dropped.
@@ -204,6 +208,17 @@ impl ScanSync {
         timing.newest_end = timing.newest_end.max(end);
         if let Some(queue) = self.scans.get_mut(lidar) {
             queue.push_back((stamp, points));
+        }
+        let newest = self.timing.iter().map(|t| t.newest_begin).fold(f64::NEG_INFINITY, f64::max);
+        let (imu, inertial) = (self.newest_imu, self.inertial);
+        let waiting_for = || match imu {
+            0.0 if inertial => "the first IMU: none of its samples has come (is its frame mounted?)".to_string(),
+            _ => format!("the first IMU (newest sample {:.1} s behind) or another lidar", newest - imu),
+        };
+        for queue in &mut self.scans {
+            if self.wait.trim(queue, |(begin, _)| *begin, newest, "lidar scans", waiting_for) {
+                self.taken = None;
+            }
         }
     }
 
@@ -268,20 +283,9 @@ impl ScanSync {
         }
         if self.inertial && (!self.levelled || !self.map_ready) {
             let mut stamp = self.imus.front().map_or(end, |s| s.stamp);
-            while stamp < end {
-                let Some(front) = self.imus.front() else {
-                    break;
-                };
-                stamp = front.stamp;
-                if stamp > end {
-                    break;
-                }
-                let Some(sample) = self.imus.pop_front() else {
-                    break;
-                };
-                self.batch.push(sample);
-                self.imu_before = self.imu_after;
-                self.imu_after = sample;
+            while stamp < end && self.imus.front().is_some_and(|s| s.stamp <= end) && self.next_imu() {
+                stamp = self.imu_after.stamp;
+                self.batch.push(self.imu_after);
             }
         }
         let (begin, points) = self.scans.get_mut(lead)?.pop_front()?;
@@ -328,6 +332,15 @@ impl ScanSync {
         })
     }
 
+    /// Moves `imu_before` and `imu_after` on by the oldest queued sample; false when none is queued.
+    pub fn next_imu(&mut self) -> bool {
+        let Some(next) = self.imus.pop_front() else {
+            return false;
+        };
+        self.imu_before = std::mem::replace(&mut self.imu_after, next);
+        true
+    }
+
     /// Levels from the samples so far without a scan, for a filter with no lidar: true once
     /// levelled.
     pub fn level_without_scans(&mut self) -> Option<Level> {
@@ -335,10 +348,8 @@ impl ScanSync {
             return None;
         }
         let newest = self.newest_imu;
-        while let Some(sample) = self.imus.pop_front() {
-            self.batch.push(sample);
-            self.imu_before = self.imu_after;
-            self.imu_after = sample;
+        while self.next_imu() {
+            self.batch.push(self.imu_after);
         }
         self.level(newest)
     }
@@ -371,13 +382,7 @@ impl ScanSync {
             return None;
         }
         self.levelled = true;
-        while begin > self.imu_after.stamp {
-            let Some(next) = self.imus.pop_front() else {
-                break;
-            };
-            self.imu_before = self.imu_after;
-            self.imu_after = next;
-        }
+        while begin > self.imu_after.stamp && self.next_imu() {}
         let world_gravity = self.level_config.gravity;
         let measured = (-1.0 * self.mean_accel) * world_gravity / 1.0;
         let gravity = Vector3::new(0.0, 0.0, -world_gravity);
