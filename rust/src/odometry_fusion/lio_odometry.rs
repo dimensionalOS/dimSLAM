@@ -990,7 +990,6 @@ impl LioOdometry {
             self.map.insert(&self.map_seed);
             self.map_seed = Vec::new();
             self.map_ready = true;
-            self.filter.anchor_pose();
             return Some(None);
         }
         let blank = SurfacePoint {
@@ -1783,28 +1782,27 @@ def Xform "robot" {
         assert!(turn_error < bias.norm(), "{turn_error}");
     }
 
-    /// One 100 ms sweep from `start_s` of a 10 x 10 x 4 m box room seen from (0.3, -0.2, 0) (body frame = lidar
-    /// frame), points on a `spacing` grid of each wall, timed by azimuth.
+    /// One 100 ms sweep from `start_s` of a closed 9.74 x 9.74 x 3.74 m box room seen from (0.3, -0.2, 0) (body frame =
+    /// lidar frame), points on a `spacing` grid of each wall, the floor and the ceiling, timed by azimuth. Off the map's 0.5 m voxel boundaries,
+    /// as real surfaces are: a point exactly on one flips voxels with any pose update, however small.
     fn room_scan(spacing: f64, start_s: f64) -> LidarScan {
         let origin = Vector3::new(0.3, -0.2, 0.0);
         let mut points = Vec::new();
         let steps = |lo: f64, hi: f64| {
             (0..=((hi - lo) / spacing).round() as i32).map(move |i| lo + spacing * i as f64)
         };
-        for a in steps(-5.0, 5.0) {
-            for z in steps(-1.0, 3.0) {
-                for wall in [
-                    Vector3::new(5.0, a, z),
-                    Vector3::new(-5.0, a, z),
-                    Vector3::new(a, 5.0, z),
-                    Vector3::new(a, -5.0, z),
-                ] {
-                    let p = wall - origin;
-                    let azimuth = p.y.atan2(p.x) + std::f64::consts::PI;
-                    let offset = (azimuth / (2.0 * std::f64::consts::PI) * 99e6) as u32;
-                    points.push(([p.x as f32, p.y as f32, p.z as f32], offset));
-                }
-            }
+        let walls = steps(-4.87, 4.87).flat_map(|a| {
+            steps(-0.87, 2.87).flat_map(move |z| {
+                [Vector3::new(4.87, a, z), Vector3::new(-4.87, a, z), Vector3::new(a, 4.87, z), Vector3::new(a, -4.87, z)]
+            })
+        });
+        let floor_and_ceiling = steps(-4.87, 4.87)
+            .flat_map(|x| steps(-4.87, 4.87).flat_map(move |y| [Vector3::new(x, y, -0.87), Vector3::new(x, y, 2.87)]));
+        for surface in walls.chain(floor_and_ceiling) {
+            let p = surface - origin;
+            let azimuth = p.y.atan2(p.x) + std::f64::consts::PI;
+            let offset = (azimuth / (2.0 * std::f64::consts::PI) * 99e6) as u32;
+            points.push(([p.x as f32, p.y as f32, p.z as f32], offset));
         }
         points.sort_by_key(|(_, t)| *t);
         LidarScan {
