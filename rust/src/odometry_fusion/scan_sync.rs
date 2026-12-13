@@ -220,6 +220,15 @@ impl ScanSync {
         }
     }
 
+    /// s: the shortest mean period among the lidars that have sent two scans or more.
+    pub fn sweep_period(&self) -> Option<f64> {
+        self.timing
+            .iter()
+            .filter(|timing| timing.scans >= 2 && timing.mean_period > 0.0)
+            .map(|timing| timing.mean_period)
+            .reduce(f64::min)
+    }
+
     pub fn pending_scans(&self) -> usize {
         self.scans.iter().map(VecDeque::len).sum()
     }

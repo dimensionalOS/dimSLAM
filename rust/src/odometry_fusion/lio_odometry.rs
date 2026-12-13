@@ -24,7 +24,7 @@ use super::lio_filter::{
 };
 use super::{DeskewConfig, DeskewFrame, InitialStds, LidarConfig, MapConfig};
 use super::point_map::{to_world, PointMap};
-use super::scan_points::{surface_points, voxel_centroids, SurfacePoint};
+use super::scan_points::{decimated, surface_points, voxel_centroids, SurfacePoint};
 use super::scan_sync::{latest_ms, ros_seconds, Level, LevelConfig, Leveller, ScanSync, SyncedScan};
 use crate::log::WaitBound;
 use crate::types::LidarScan;
@@ -855,6 +855,8 @@ impl LioOdometry {
         let Some(config) = self.lidar_configs.get(lidar) else {
             return;
         };
+        let kept = decimated(scan, config.input_decimate);
+        let scan = &*kept;
         let mut points = surface_points(scan, config.min_range, config.keep_every, config.duplicate_tolerance);
         self.heard.from(Some(self.imus.len() + lidar), begin + latest_ms(&points) as f64 / 1000.0);
         // the filter never matches the robot's own body (legs move with it, not the world)

@@ -137,6 +137,9 @@ pub struct LidarConfig {
     pub max_wait_periods: f64,
     /// m: nearer points are the robot itself.
     pub min_range: f64,
+    /// Keeps every this-many-th point of a sweep as it lands, before anything reads it (the
+    /// deskewed cloud, the body mask, then `keep_every`); 1 keeps every point.
+    pub input_decimate: u32,
     /// Keep every this many usable points of a scan.
     pub keep_every: u32,
     /// m: a scan is thinned to one point per cube of this side; 0 keeps every point.
@@ -161,6 +164,7 @@ impl Default for LidarConfig {
             point_variance: 0.01,
             max_wait_periods: 2.0,
             min_range: 0.5,
+            input_decimate: 1,
             keep_every: 3,
             scan_cube: 0.2,
             duplicate_tolerance: 1e-7,

@@ -637,14 +637,42 @@ impl DimSlamCore {
 
     /// Runs the filter as far as its inputs reach, keeping every pose it publishes.
     fn drain(&mut self) {
+        let before = self.odometry.history().newest();
+        let mut fused = 0u32;
         while let Some(published) = self.odometry.step() {
             let Some(pose) = published else { continue };
+            fused += 1;
             self.produced += 1;
             if !self.produced.is_multiple_of(u64::from(self.publish_every)) {
                 continue;
             }
             self.keep(pose);
         }
+        self.warn_burst(before, fused);
+    }
+
+    /// One input normally moves the filter on by one sweep period; several sweeps over two periods or more at once
+    /// mean they were held back (a lidar waited for, or the caller behind) while the pose stood still, and it now jumps.
+    fn warn_burst(&self, before: Option<f64>, fused: u32) {
+        if fused < 2 || self.lidars.is_empty() {
+            return;
+        }
+        let (Some(before), Some(after), Some(sweep_s)) =
+            (before, self.odometry.history().newest(), self.odometry.sync.sweep_period())
+        else {
+            return;
+        };
+        // two lidars' sweeps merged into one step move it on by one period: a burst skipped at least one
+        if ((after - before) / sweep_s).round() < 2.0 {
+            return;
+        }
+        warn_throttled!(
+            sweeps = fused,
+            gap_s = after - before,
+            sweep_s,
+            "the filter fused several sweeps at once: its pose stood still for gap_s, then jumped \
+             (a lidar was waited for, or the caller fell behind)",
+        );
     }
 
     /// The body's estimate at `timestamp_ns` (see `StateHistory::location_at`), at any rate a caller wants; None

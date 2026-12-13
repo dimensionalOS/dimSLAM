@@ -16,6 +16,30 @@ pub struct SurfacePoint {
     pub time_ms: f32,
 }
 
+/// Every `every`-th point of `scan` (with its time, tag and intensity), the first one kept; the
+/// whole scan when `every` is 1 or less.
+pub fn decimated(scan: &LidarScan, every: u32) -> std::borrow::Cow<'_, LidarScan> {
+    let every = every.max(1) as usize;
+    if every == 1 {
+        return std::borrow::Cow::Borrowed(scan);
+    }
+    let n = scan.points.len();
+    fn pick<T: Copy>(values: &[T], n: usize, every: usize) -> Vec<T> {
+        if values.len() != n {
+            return values.to_vec();
+        }
+        values.iter().step_by(every).copied().collect()
+    }
+    std::borrow::Cow::Owned(LidarScan {
+        timestamp_ns: scan.timestamp_ns,
+        frame_id: scan.frame_id.clone(),
+        points: pick(&scan.points, n, every),
+        offsets_ns: pick(&scan.offsets_ns, n, every),
+        tags: pick(&scan.tags, n, every),
+        intensities: pick(&scan.intensities, n, every),
+    })
+}
+
 /// A scan's usable points, in scan order, picked as Point-LIO picks them so the two can be
 /// compared stage by stage: points whose tag marks a low-confidence return are skipped (a
 /// scan without tags has none), every `keep_every`th of the rest is kept, and of those, the
@@ -212,6 +236,17 @@ mod tests {
             point(1.0e6, 1.0e6, 1.0e6, 1.0),
         ];
         assert_eq!(voxel_centroids(&far, 0.01), vec![far[1], far[0]]);
+    }
+
+    #[test]
+    fn decimating_keeps_every_nth_point_with_its_own_time() {
+        let points: Vec<[f32; 3]> = (0..7).map(|i| [i as f32, 0.0, 0.0]).collect();
+        let whole = scan(points, (0..7).map(|i| i * 10).collect());
+        assert!(matches!(decimated(&whole, 1), std::borrow::Cow::Borrowed(_)));
+        let kept = decimated(&whole, 3);
+        assert_eq!(kept.points, vec![[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [6.0, 0.0, 0.0]]);
+        assert_eq!(kept.offsets_ns, vec![0, 30, 60]);
+        assert!(kept.tags.is_empty() && kept.intensities.is_empty());
     }
 
     fn scan(points: Vec<[f32; 3]>, offsets_ns: Vec<u32>) -> LidarScan {
