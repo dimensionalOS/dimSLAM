@@ -385,8 +385,15 @@ impl DimSlamCore {
         self.drain();
     }
 
-    /// A scan from a listed lidar frame, placed relative to the output frame by tf.
+    /// A scan from a listed lidar frame, placed relative to the output frame by tf: `push_cloud` then `fuse`.
     pub fn handle_cloud(&mut self, scan: &LidarScan, tf: &dyn TfLookup) {
+        self.push_cloud(scan, tf);
+        self.fuse();
+    }
+
+    /// Takes a scan in without running the filter: with deskew on, it is deskewed now (by the poses the filter
+    /// already has), so `take_deskewed` can hand it out before `fuse` spends its time matching it.
+    pub fn push_cloud(&mut self, scan: &LidarScan, tf: &dyn TfLookup) {
         let Some(lidar) = self.lidars.iter().position(|frame| *frame == scan.frame_id) else {
             warn_throttled!(
                 key = (&scan.frame_id,);
@@ -402,6 +409,10 @@ impl DimSlamCore {
             self.odometry.set_lidar_mount(lidar, mount.0, mount.1);
         }
         self.odometry.push_scan(lidar, scan);
+    }
+
+    /// Runs the filter as far as its inputs reach (what every handle_* does after taking its input in).
+    pub fn fuse(&mut self) {
         self.drain();
     }
 
